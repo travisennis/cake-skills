@@ -1,6 +1,6 @@
 ---
 name: debugging-cake
-description: Triage a recent cake CLI failure fast: `None`/empty/truncated output, a bare "Tool error:", a crash, hang, or mid-stream interrupt, or the user says their last run broke. Names what broke; not a full session review. Use `debugging-cake-sandbox` for sandbox denials, `analyzing-cake-sessions` for review.
+description: 'Triage a recent cake CLI failure fast: `None`/empty/truncated output, a bare "Tool error:", a crash, hang, or mid-stream interrupt, or the user says their last run broke. Names what broke; not a full session review. Use `debugging-cake-sandbox` for sandbox denials, `analyzing-cake-sessions` for review.'
 ---
 
 # Debugging Failed Cake Runs
