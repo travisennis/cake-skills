@@ -1,6 +1,6 @@
 ---
 name: debugging-cake-sandbox
-description: Diagnose sandbox denials in cake: `Operation not permitted (os error 1)`, `Permission denied`, or sandbox-init errors when a command works outside cake but fails in the Bash tool; cargo/flock/fcntl behaving differently under cake; a nested `cake` process (`cake` launching `cake`) failing at startup; or mentions of Seatbelt, sandbox-exec, Landlock, `--sandbox`, or `CAKE_SANDBOX`.
+description: 'Diagnose sandbox denials in cake: `Operation not permitted (os error 1)`, `Permission denied`, or sandbox-init errors when a command works outside cake but fails in the Bash tool; cargo/flock/fcntl behaving differently under cake; a nested `cake` process (`cake` launching `cake`) failing at startup; or mentions of Seatbelt, sandbox-exec, Landlock, `--sandbox`, or `CAKE_SANDBOX`.'
 ---
 
 # Debugging Cake Sandbox Denials
