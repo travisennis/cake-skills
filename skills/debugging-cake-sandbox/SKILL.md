@@ -1,6 +1,6 @@
 ---
 name: debugging-cake-sandbox
-description: 'Diagnose sandbox denials in cake: `Operation not permitted (os error 1)`, `Permission denied`, or sandbox-init errors when a command works outside cake but fails in the Bash tool; cargo/flock/fcntl behaving differently under cake; a nested `cake` process (`cake` launching `cake`) failing at startup; or mentions of Seatbelt, sandbox-exec, Landlock, `--sandbox`, or `CAKE_SANDBOX`.'
+description: 'Diagnose sandbox denials in cake: `Operation not permitted (os error 1)`, `Permission denied`, or sandbox-init errors when a command works outside cake but fails in the Bash tool; Git/SCM/SSH metadata, keys, and agents; cargo/flock/fcntl behaving differently under cake; a nested `cake` process failing at startup; or mentions of Seatbelt, sandbox-exec, Landlock, `--sandbox`, or `CAKE_SANDBOX`.'
 ---
 
 # Debugging Cake Sandbox Denials
@@ -58,7 +58,7 @@ The **nested-Seatbelt fallback** is different: when cake's startup probe reports
 sandbox), cake warns, skips its own child profile, and relies on the inherited
 parent sandbox. Diagnose denials against that parent policy; do not weaken
 cake's profile to fix them. A **nested `cake` process** hits this fallback too;
-§5 covers the separate startup failures it then causes.
+§6 covers the separate startup failures it then causes.
 
 To trace a denied operation:
 
@@ -112,6 +112,16 @@ diagnosis:
 4. Landlock does not grant a separate file-lock class. An `flock`/`fcntl` error
    is not evidence for a Seatbelt-style `file-lock` rule on Linux; find the path
    and the underlying filesystem operation first.
+5. Landlock does not restrict `access(2)`, so `test -r` and `test -w` can
+   succeed while the actual read or write is denied. Verify with a real
+   operation: `cat <path> >/dev/null` for a read, and an actual write for a
+   write. Redirect a private key so its bytes do not enter the transcript.
+
+A failed sandboxed Linux command that reports `Permission denied` without an
+explicit sandbox phrase is marked `[Possible sandbox restriction]`, not
+`[Sandbox restriction]`, because ordinary filesystem permissions and Landlock
+denials both surface as EACCES. Confirm with `cake debug grants` and `ls -l`;
+the marker alone is not proof.
 
 ## 3. Find the denied path, then grant it
 
@@ -155,15 +165,18 @@ actual paths and source statuses.
 
 Then grant the narrowest authority that unblocks the command:
 
-- **`[sandbox]` in `settings.toml`** — `read_only = ["~/some/dir"]` grants read +
-  execute; `writable = ["~/.cache/thing"]` grants read + write + execute. Both
-  accept absolute, relative, and `~` paths and merge across global, project, and
-  the selected profile. Under `--sandbox read-only`, `writable` entries are
-  demoted to read-only.
+- **`[sandbox]` in `settings.toml`** — use `read_only` for a read or execute
+  denial: `read_only = ["~/some/dir"]` grants read + execute. Use `writable` for
+  a write denial: `writable = ["~/.cache/thing"]` grants read + write +
+  execute. `read_only` accepts files or directories; `writable` accepts
+  directories only. Both accept absolute, relative, and `~` paths and merge
+  across global, project, and the selected profile. Under `--sandbox read-only`,
+  `writable` entries are demoted to read-only.
 - **`directories` in `settings.toml`** — persistent read-write access under
   `workspace-write`, shared with the filesystem tools. Demoted under
   `read-only`.
-- **`--add-dir <PATH>`** — read-only for one invocation; repeatable.
+- **`--add-dir <PATH>`** — read-only for one invocation; repeatable; accepts
+  directories only, so it cannot grant one file.
 - **`--sandbox read-only | workspace-write | danger-full-access`** — a policy
   change, not a grant. `danger-full-access` applies no profile at all; it is not
   the repair for a denied standard path.
@@ -179,7 +192,158 @@ Three caveats that cause most repeat failures:
 - `[sandbox]` and `directories` changes take effect on the **next** cake
   invocation, not the current one.
 
-## 4. If a standard path should already be allowed
+## 4. Git, SSH, and SCM metadata
+
+Under the sandboxed policies, macOS Seatbelt and Linux Landlock both grant the
+Bash tool read-only access to the individual SCM metadata files. These are not
+directory grants: a recursive `~/.ssh` grant would expose every private key.
+
+| Path | Grant | Notes |
+| --- | --- | --- |
+| `~/.gitconfig` | read-only, both platforms | Can define credential helpers, `url.*.insteadOf` rewrites, and include paths. Read it when diagnosing Git authentication, but treat it as sensitive: a helper names the store that holds the credential, and a rewritten URL can embed one. Do not paste it into a report; redact URL credentials. |
+| `~/.gitignore` | read-only, both platforms | Global ignore rules. |
+| `~/.config/git` | built-in read-only Git metadata | XDG Git configuration directory, granted when it exists. |
+| `~/.gitattributes` | built-in read-only Git metadata | Global attributes, granted when it exists. |
+| `~/.ssh/config` | read-only, both platforms | Host aliases, proxy commands, and identity-file names. |
+| `~/.ssh/known_hosts` | read-only, both platforms | Host-key records. `ssh` can verify a known host but cannot append a new key. |
+| private keys under `~/.ssh` | denied by default | Grant one key file explicitly; never the directory. |
+
+The four individual files (`~/.gitconfig`, `~/.gitignore`, `~/.ssh/config`, and
+`~/.ssh/known_hosts`) are added only to the Bash projection. `Read` and
+`ReadImage` do not inherit them, and `~/.ssh` remains on the in-process
+credential denylist. `~/.config/git` and `~/.gitattributes` are ordinary
+built-in read-only system paths, so the file tools can read those two when they
+exist.
+
+macOS also grants a literal read of the `~/.ssh` directory for listing, so
+`ls ~/.ssh` works there, but that grant does not make private-key files
+readable. Linux cannot grant only a directory's entries, and a recursive
+`~/.ssh` grant would expose private keys, so Linux grants no directory listing.
+Directory listing and file reads are separate: `~/.ssh/config` and
+`~/.ssh/known_hosts` are built-in read grants, while any other file, including a
+private key, needs an explicit `[sandbox].read_only` entry for Bash on both
+platforms. A tool that only lists `~/.ssh` works on macOS and fails on Linux;
+give it an explicit path instead of relying on directory access.
+
+### Grant a private key file
+
+File-key authentication needs an explicit grant for the key file in the
+**global** `settings.toml` (`<config>/cake/settings.toml`). A project
+`.cake/settings.toml` grant is authority-bearing and requires project trust, so
+put a key grant in global settings where a repository cannot add it:
+
+```toml
+[sandbox]
+read_only = ["~/.ssh/id_ed25519"]
+```
+
+`read_only` accepts a file or a directory and grants read + execute. For a key
+under `~/.ssh`, only Bash can use the grant because the in-process credential
+denylist wins. Grant the individual key file and nothing broader. All of these
+expose every private key and are never the fix: `read_only = ["~/.ssh"]`,
+`writable = ["~/.ssh"]`, and `directories = ["~/.ssh"]`. Bash can then use the
+key, for example:
+
+```bash
+GIT_SSH_COMMAND='ssh -i ~/.ssh/id_ed25519' git fetch
+```
+
+The in-process `Read` and `ReadImage` tools still reject the key because `~/.ssh`
+is on their credential denylist, even though the key file is explicitly granted.
+That split is intentional: a command can use the key; the model cannot read its
+bytes as file content.
+
+`--add-dir` accepts directories only, so it cannot grant one key file for a
+single invocation. `[sandbox].writable` also accepts directories only; do not
+use it for a key or `known_hosts`, because the only directory covering a key
+under `~/.ssh` is `~/.ssh` itself. There is no `[sandbox.ssh]` table in current
+cake; do not add one expecting an effect. SSH-specific key and agent settings
+are future work. Use `[sandbox].read_only` for a key file and the inherited
+`SSH_AUTH_SOCK` for an agent.
+
+### SSH agent and `SSH_AUTH_SOCK`
+
+An agent started **outside** cake works through the inherited `SSH_AUTH_SOCK`
+environment variable:
+
+- On macOS, the Seatbelt profile grants read and write to the socket file that
+  `SSH_AUTH_SOCK` names, read-only access to its parent directory for traversal,
+  and the standard `/tmp/ssh-*/agent.<pid>` and `/private/tmp/ssh-*/agent.<pid>`
+  layouts. This is a literal socket grant.
+- On Linux, the Landlock ruleset is ABI V5, which does not mediate Unix-domain
+  socket connects. Cake emits no socket rule; an inherited socket works when the
+  agent process outside cake holds the key. That is not a filesystem grant: it
+  gives no access to the key file, to `~/.ssh`, or to directory listing.
+
+Start the agent before launching cake, or inherit `SSH_AUTH_SOCK` from the shell
+that starts cake. If a command reports "Could not open a connection to your
+authentication agent", inspect the variable and the agent rather than adding a
+filesystem grant:
+
+```bash
+printf 'SSH_AUTH_SOCK=%s\n' "${SSH_AUTH_SOCK-<unset>}"
+ssh-add -l
+cake doctor --json
+```
+
+`cake doctor --json` reports `data.ssh_auth_sock.status` as `unset`, `relative`,
+`missing`, `not-a-socket`, `unreadable`, or `socket`, with `path` when a value
+is set. Doctor inspects the path but does not connect to the socket, so `socket`
+means only that the entry is a socket, not that an agent answers or holds a key.
+`unset` is informational when you authenticate with a key file. A relative,
+missing, unreadable, or non-socket value also appears as a `grants.ssh_agent`
+finding and still exits `0`. If `data.ssh_auth_sock` is absent, the cake build
+predates this diagnostic; inspect `${SSH_AUTH_SOCK-}` and
+`test -S "$SSH_AUTH_SOCK"` directly.
+
+### Inspect the SCM grants
+
+`cake debug grants --json` is authoritative for the paths actually in effect.
+With `jq` installed:
+
+```bash
+cake debug grants --json | jq '.data.sandbox_only_read'
+cake debug grants --json | jq '.data.projections.bash_read_execute'
+cake debug grants --json | jq '.data.sources[] | select(.id == "builtin_scm_read_paths")'
+```
+
+- `data.sandbox_only_read` is the Bash-only read set; the four SCM metadata
+  files appear here when they exist.
+- `data.projections.bash_read_execute` is the final Bash read + execute
+  projection. The SCM reads and an explicit key-file grant appear here.
+- The `builtin_scm_read_paths` source in `data.sources` lists each metadata path
+  with `status` (`granted`, `missing`, and so on). A `missing` path is not in
+  the effective set.
+- `data.denied` lists `~/.ssh` as a `directory` denial for the file tools. An
+  explicit key-file grant appears in `data.read_only` and in the Bash
+  projection, while the denial still applies to `Read` and `ReadImage`.
+
+If `builtin_scm_read_paths` is absent, the cake build predates these grants.
+Add the specific metadata file to global `[sandbox].read_only`; do not fall back
+to a `~/.ssh` directory grant.
+
+### Verify on Linux
+
+Landlock does not restrict `access(2)`, so `test -r` and `test -w` can succeed
+while the real operation is denied. Verify with an actual read and check the
+exit status:
+
+```bash
+cat ~/.ssh/id_ed25519 >/dev/null && echo readable || echo denied
+```
+
+Redirect a private key's output so its bytes do not enter the transcript. The
+same test works for `~/.ssh/config`, `~/.ssh/known_hosts`, and `~/.gitconfig`;
+print those only when needed, and redact any URL credentials.
+
+A Linux command that fails with `Permission denied` and no explicit sandbox
+phrase is reported as `[Possible sandbox restriction]`, not
+`[Sandbox restriction]`, because Landlock denials and ordinary filesystem
+permissions both surface as EACCES. Confirm with the grant report and `ls -l`;
+the marker alone is not proof of a sandbox denial. On macOS, a confirmed
+Seatbelt denial is marked `[Sandbox restriction]`.
+
+## 5. If a standard path should already be allowed
 
 If a standard toolchain, cache, or system path is denied under the default
 policy, that is a cake gap, not a user error. Do not weaken your sandbox or
@@ -192,7 +356,7 @@ failing command with its full stderr. File it at
 <https://github.com/travisennis/cake/issues>. Keep the §3 grant in place until a
 cake release fixes the gap, then remove it.
 
-## 5. Running cake inside cake
+## 6. Running cake inside cake
 
 When a cake run launches another `cake` process through the Bash tool — or any
 harness runs cake inside a sandbox that already constrains it — the inner
@@ -248,7 +412,7 @@ them because the inner process inherits the outer profile; neither fix changes
 the outer policy. On a cake release that predates these defaults, also add
 `read_only = ["~/.config/cake"]`.
 
-## 6. Common failures
+## 7. Common failures
 
 | Symptom | Interpretation |
 | --- | --- |
@@ -258,10 +422,17 @@ the outer policy. On a cake release that predates these defaults, also add
 | `flock`/`fcntl` fails on macOS | Trace for a denied `file-lock` or path operation; Seatbelt grants `file-lock` separately. |
 | `flock`/`fcntl` fails on Linux | Trace the accessed file and ordinary filesystem op; Landlock has no lock permission. |
 | Landlock partially/not enforced | Treat as sandbox unavailability; verify kernel support rather than widening paths. |
-| Nested `cake` aborts with `Error: File exists (os error 17)` before any output | The outer sandbox denies the writes the inner run needs to `~/.cache/cake` / `~/.local/share/cake`; set `CAKE_DATA_DIR` or grant them (§5). |
-| Inner `--sandbox read-only` has no effect | macOS Seatbelt cannot nest; the inner profile is skipped and the outer policy governs (§5). |
+| `test -r` says readable but `cat` is denied on Linux | Landlock does not restrict `access(2)`; test with an actual read (§2, §4). |
+| `ls ~/.ssh` denied on Linux | Expected: only macOS grants directory listing. Grant the individual key or metadata file, never `~/.ssh` (§4). |
+| SSH key authentication fails or the key is denied | Grant the individual key file in global `[sandbox].read_only`; never the `~/.ssh` directory (§4). |
+| `ssh` cannot append to `~/.ssh/known_hosts` | The file is read-only to the sandbox. Update it outside cake or point `UserKnownHostsFile` at a file in a writable directory; `writable = ["~/.ssh"]` is never the fix. |
+| `Could not open a connection to your authentication agent` | `SSH_AUTH_SOCK` is unset or the agent is not reachable. Start the agent outside cake, inherit the socket, and check `cake doctor --json` (§4). |
+| Git authentication fails though `~/.gitconfig` is readable | The config is readable; the credential helper's store or socket may not be. Identify the helper and grant only the specific path it needs. |
+| Linux `Permission denied` marked `[Possible sandbox restriction]` | EACCES is ambiguous; confirm with grants and `ls -l`, not the marker alone (§2). |
+| Nested `cake` aborts with `Error: File exists (os error 17)` before any output | The outer sandbox denies the writes the inner run needs to `~/.cache/cake` / `~/.local/share/cake`; set `CAKE_DATA_DIR` or grant them (§6). |
+| Inner `--sandbox read-only` has no effect | macOS Seatbelt cannot nest; the inner profile is skipped and the outer policy governs (§6). |
 
-## 7. Verify and report
+## 8. Verify and report
 
 After changing grants: repeat the original command from the original working
 directory with the original policy and grants, and show that an **unrelated**
