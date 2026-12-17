@@ -73,8 +73,21 @@ Current persisted sessions are append-only JSONL format version 4:
 Validate: the file exists and is valid JSONL (allow a possible partial trailing
 record); the first record is `session_meta` with `format_version: 4`. Inspect
 `session_id`, `working_directory`, `model`, `tools`, `cake_version`, git
-metadata. Files beginning with `session_start`, `init`, or `result` are legacy;
-redirected `--output-format stream-json` output is not a resumable session.
+metadata. Redirected `--output-format stream-json` output is not a resumable
+session.
+
+Cake also reads legacy formats read-only: format 2 starts with `session_start`
+(no task boundaries or usage records) and format 3 starts with `init`; its body
+`init` lines are metadata and one `result` maps to a synthetic
+`task_start`/`task_complete` pair with task id `legacy-result` (latest body
+`init` or header timestamp; result outcome, duration, turn count, optional
+permission denials, and usage; `tool_call_count` absent, `num_turns` ignored,
+`error_max_turns` mapped to `limit_exceeded` with limit `max_turns`). Legacy
+files predate native compaction checkpoints and `turn_usage` purpose metadata,
+and are never rewritten: `--resume --read-only`, `--fork`, listing, usage,
+replay, and `debug session` read them, while an appending `--resume` and
+`sessions checkpoint` reject them with exit 3. A format-3 `result` is the only
+legacy task-level usage source; format 2 has no task records.
 
 ### Liveness
 
@@ -113,32 +126,51 @@ Distinguish records restored into model history (they consume LLM context) from
 diagnostic metadata. This matters for any "session bloat" or "context growth"
 recommendation.
 
-**LLM-visible** (restored via `--resume`/`--fork`): `message`, `reasoning`,
-`function_call`, `function_call_output`.
+The session file is the **raw audit history**: every record ever appended,
+including retired conversation records and diagnostics. **Model-visible
+context** is a projection of that history: all conversation records when no
+checkpoint exists, or the latest checkpoint's summary and retained tail plus
+later history when one does. Use raw history for tool-use, outcome, and
+integrity findings across the whole session; use the active projection for
+what the model saw, context size, and context-growth findings.
 
-**Metadata / audit-only** (never restored): `session_meta`, `task_start`,
-`task_complete`, `prompt_context`, `hook_event`, `skill_activated`, `turn_usage`
-(also streamed as a live record; see the caveat below).
+**Conversation records** (restored via `--resume`/`--fork` and projected into
+requests): `message`, `reasoning`, `function_call`, `function_call_output`.
+A `message` with `"undelivered": true` is audit-only: replay emits it, but
+resume, fork, checkpoint preparation, and the projection skip it.
 
-Implications: `hook_event`, `prompt_context`, `skill_activated`, `turn_usage`,
-and task boundaries add zero LLM context; `prompt_context` is an audit snapshot,
-not what the model saw on later turns.
+**Metadata / audit-only** (never provider messages): `session_meta`,
+`task_start`, `task_complete`, `prompt_context`, `hook_event`,
+`skill_activated`, `mcp_tools_activated`, `turn_usage`, `compaction_start`,
+`compaction_end`, and `compaction`. A `compaction` record is a durable
+checkpoint: its `summary` and `retained` tail enter a request only through the
+active projection below; `compaction_start` and `compaction_end` never enter
+model context. `prompt_context` is an audit snapshot, not a record restored as
+a conversation message.
+
+Implications: metadata and lifecycle records add zero LLM messages;
+`prompt_context` is an audit snapshot, not what the model saw on later turns;
+retired raw conversation records remain in the file for audit and replay but do
+not enter later requests.
 
 > **`turn_usage` ordering caveat**: `turn_usage` is a per-provider-attempt
-> accounting record. Cake writes one for every main-agent attempt that reports
-> usage, at the provider boundary - after the response is parsed, before the
-> agent appends that response's conversation records - so a `turn_usage` line can
-> appear *before* the `reasoning`/`function_call` items it accounts for, and its
+> accounting record. Cake writes one for every provider attempt that reports
+> usage (main-agent and compaction-summary), at the provider boundary - after
+> the response is parsed, before the agent appends that response's conversation
+> records - so a `turn_usage` line can appear *before* the
+> `reasoning`/`function_call` items it accounts for, and its
 > `timestamp` can be microseconds *later* than theirs. Append order and payload
 > timestamps are captured at different points in the provider/agent pipeline; the
 > ordering is intentional and keeps usage durable when the attempt is retried,
 > discarded, or the task fails before conversation records are persisted. Read the
 > record by its `turn`, `attempt` (1-based), `terminal_class`, and `usage`
-> fields; `attempt` and `terminal_class` appear only for retried or failed
-> attempts. A first successful attempt keeps the legacy shape with both fields
-> absent, even when the run later discards that response under context pressure,
-> so never infer a discard from the usage record alone. A `turn_usage` line
-> before parsed response items is not a session-integrity problem.
+> fields. On main-agent records, `attempt` and `terminal_class` appear only for
+> retried or failed attempts; a first successful main-agent attempt keeps the
+> legacy shape with both fields absent, even when the run later discards that
+> response under context pressure, so never infer a discard from the usage
+> record alone. Compaction-summary records always carry both fields. A
+> `turn_usage` line before parsed response items is not a session-integrity
+> problem.
 >
 > The record is also streamed: a live run with `--output-format stream-json` and
 > `cake --output-format stream-json replay <uuid>` emit a `turn_usage` record for
@@ -151,23 +183,142 @@ not what the model saw on later turns.
 > and `usage_presence` is `complete`. Partial or legacy records omit them, so
 > missing budget fields mean "not measured", not a zero or unchanged context.
 > Summary and compaction provider attempts are session and telemetry audit data;
-> they are never streamed as context measurements.
+> they are never streamed as context measurements. Compaction summary attempts
+> also write session and telemetry `turn_usage` records with
+> `purpose: "compaction"`, `compaction_id`, and `summary_step`; live and
+> replayed stream-json omit them, though `task_complete.usage` still includes
+> their tokens. Filter on `purpose`; an absent `purpose` means main.
 
 > **Reasoning `summary` caveat**: it is a protocol artifact, not a human summary.
 > On Chat Completions cake hardcodes `["Thinking..."]`; on the Responses API it is
 > echoed for multi-turn but its value depends on the provider. Judge reasoning by
 > the `content` field, never `summary`.
 
+### Compaction checkpoints and the active projection
+
+Native compaction keeps the session format at version 4 and adds a
+`compaction` record with its own `checkpoint_version` (currently `1`): a summary
+of retired history plus a `retained` tail. Automatic adaptive compaction wraps
+a prepared attempt in `compaction_start` and `compaction_end` lifecycle
+records; `cake sessions checkpoint` (external callers) appends one `compaction`
+record. Raw history before a checkpoint stays in the file as audit
+data; it is no longer sent to the model.
+
+**Active projection.** The active checkpoint is the latest `compaction` record
+in physical file order, not the newest timestamp or latest lifecycle end. If
+there is no `compaction` record, the model-visible conversation is all raw
+conversation records in order (excluding `undelivered` messages). With one, the
+provider request is, in order:
+
+1. The leading System/Developer **prompt prefix** for the current task - it is
+   never retired and stays ahead of the summary. In the file, the stable System
+   prompt is `session_meta.system_prompt` and the stable Developer messages are
+   the latest task's first `task_start.prompt_prefix.stable_developer_count`
+   `prompt_context` records (the runtime message is last when
+   `runtime_context` is true; later `prompt_context` records belong to hooks or
+   output schema). `prompt_prefix.decision` records whether the prefix was
+   `initial`, `reused`, or `rebuilt`; sessions written before `prompt_prefix`
+   existed still carry `prompt_context` snapshots, and resume or fork rebuilds
+   the prefix. A mid-history `message` with role `developer` (for example a
+   scoped `AGENTS.md` injection) is ordinary conversation history, not part of
+   the prefix.
+2. One Cake-authored user-role message containing the literal marker
+   `[Historical context summary of earlier work in this session. It is
+   reference material, not a new user request.]` followed by
+   `compaction.summary`.
+3. The `compaction.retained` records in stored order - the restricted
+   `message`, `reasoning`, `function_call`, `function_call_output` union.
+   Checkpoint-local `pin`, `origin`, `unconsumed_images`, `skill_read`, and
+   `source_task` metadata are provenance, never provider-visible.
+4. Raw conversation records after the latest `compaction` record's positional
+   boundary, in order, skipping `undelivered` messages.
+
+The boundary is the count of conversation items before the latest `compaction`
+record (audit-only records and undelivered prompts do not count). Records before
+it are never also sent from raw history, so retained copies appear once; the
+leading prompt prefix stays even if the boundary is at or inside it. Earlier
+checkpoints are audit-only: a later checkpoint's retained tail may carry content
+from them, and the latest checkpoint replaces the projection.
+`cake --output-format stream-json replay <uuid>` is the raw transcript stream,
+not the projection: it emits pre-checkpoint records, lifecycle records, and the
+checkpoint record in physical order, never expands the retained tail into extra
+message/tool events, and leaves rebuilding the projection to the consumer.
+
+**Lifecycle shapes.** Join `compaction_start`, `compaction`, and
+`compaction_end` by `checkpoint_id`; summary-purpose `turn_usage` records join
+the same operation through `compaction_id` (same UUID) and `summary_step`
+(1-based logical summary request). All records carry `task_id`; `trigger` is
+`threshold`, `overflow`, or `manual`.
+
+- **Committed:** `compaction_start`, any summary-purpose `turn_usage` records,
+  one `compaction`, then a `compaction_end` with `status: "committed"`. A
+  checkpoint is durable and active as soon as it is appended; a missing end
+  (killed writer) does not undo it. Stream-json and replay omit summary-purpose
+  `turn_usage`, so their visible order is start, checkpoint, committed end.
+- **Failed:** a prepared attempt writes start, then a failed end with
+  `failure_class` (`timeout`, `provider_error`, `tool_call_markup`,
+  `over_budget`, `incomplete`, `unsupported`, `limit_exceeded`, or `other`);
+  candidate-validation failure omits `failure_class`. Summary failures can have
+  summary-purpose `turn_usage` records and a `compaction_id` but no checkpoint.
+  A failed attempt leaves the previous active checkpoint (or raw history)
+  unchanged.
+- **End-only skip:** `status: "no_op"` or `"no_fit"` writes only a
+  `compaction_end` - no start, no checkpoint, no summary call - with the before
+  estimate and basis; after and count fields are absent. A below-trigger check
+  writes nothing.
+- **Interrupted:** a start without an end (cancelled, disconnected, or killed)
+  and a checkpoint without an end are valid; a new `task_start` abandons an
+  unfinished task and compaction, a checkpoint with a new id abandons an
+  unfinished start, and `task_complete` closes both. Replay emits only the
+  records physically present. A committed end without its start or checkpoint,
+  a second checkpoint for one `checkpoint_id`, or a non-committed end after a
+  checkpoint is corrupt.
+- **External checkpoints:** `cake sessions checkpoint` writes one `compaction`
+  record with `trigger: "manual"` and no lifecycle records. It may omit
+  `summary_usage` and `summary_time_ms`, and older checkpoints may omit newer
+  provenance fields. Treat it as a normal active checkpoint.
+
+**Usage and cache.** `task_complete.usage` is inclusive: it totals every
+reported attempt for the task, main-agent and `purpose: "compaction"` alike,
+including retries and failures. Sum all `turn_usage` for the task once to
+reconcile; never add compaction `summary_usage` or summary-purpose `turn_usage`
+again on top. Filter `purpose: "compaction"` out of main-agent measurements and
+context size: compaction attempts never carry `context_window` or
+`remaining_context_tokens`, never seed resume/fork's last-usage basis, and are
+omitted from live and replayed stream-json `turn_usage` events even though the
+stream's `task_complete.usage` still includes them. The active context baseline
+is the most recent main-agent complete `turn_usage` after the latest checkpoint;
+`task_complete.usage` is a task aggregate, not context size. A committed
+checkpoint's optional `summary_usage` aggregates summary attempts (input,
+cached input, output, hidden reasoning, visible output, total) and
+`summary_time_ms` records summary-stage wall time. Both fields may be absent on
+older or external checkpoints; `summary_usage` is also absent when the
+summarizer made no model call (including file or command summarizers), and
+`summary_time_ms` is absent when the summary stage was not measured. Missing
+`purpose` on old records means main; missing `usage_presence`, budget fields,
+`summary_usage`, `summary_time_ms`, or optional cache-write detail means not
+reported/recorded, not zero, and never proves a cache miss. `cake usage` sums
+`task_complete.usage` once and never adds `turn_usage` or `summary_usage`.
+
 ## Phase 3: Segment tasks and reconstruct flow
 
 - Group records from each `task_start` to its matching `task_complete`. Capture
   task id, timestamp, duration, subtype, `is_error`, turns, `tool_call_count`,
   usage, final result/error, `permission_denials`.
-- Reconcile usage: sum `turn_usage` records per `task_id` and compare with
-  `task_complete.usage` (recipe in Essential commands). They match when every
-  provider attempt reported usage; a retried or discarded attempt adds its own
-  record, and a transport failure that reported no usage adds none, so a sum
-  short of the task total is not automatically a defect.
+- Reconcile usage: sum every `turn_usage` record per `task_id` (main-agent and
+  `purpose: "compaction"`) and compare once with `task_complete.usage` (recipe
+  in Essential commands). The completion total is inclusive, so do not add
+  compaction `summary_usage` on top and do not compare a main-only sum against
+  it. They match when every provider attempt reported usage; a retried or
+  discarded attempt adds its own record, and a transport failure that reported
+  no usage adds none, so a sum short of the task total is not automatically a
+  defect. Use the latest `compaction` record's projection (not raw file order)
+  for current-context findings, and exclude `purpose: "compaction"` from main
+  context measurements.
+- A compaction operation's records belong to the task named by their `task_id`;
+  a task-end compaction appears before that task's `task_complete`. Check the
+  task outcome separately from compaction status: a successful task can still
+  contain failed, skipped, or interrupted compaction attempts.
 - Flag trailing tasks without `task_complete`, incomplete assistant messages,
   malformed final records, abrupt endings.
 - Correlate every `function_call` with its `function_call_output` by `call_id`.
@@ -196,7 +347,9 @@ Review `prompt_context` for AGENTS.md, skills, environment, cwd, date, sandbox
 permissions, and available tools. Flag missing, stale, unclear, or conflicting
 context; whether repository instructions were followed (especially verification
 after code/config/dependency changes); missing tools, unclear tool descriptions,
-or permission guidance that would have helped.
+or permission guidance that would have helped. When a checkpoint is active,
+judge the model-visible context from the latest `compaction` summary and
+retained tail plus later history (Phase 2), not from retired raw records.
 
 ### Reasoning
 
@@ -220,6 +373,21 @@ timeout risks. Per-attempt `turn_usage` records separate provider retries and
 cache reads from the task total (`usage.input_tokens_details.cached_tokens`).
 Correlate session id and timestamps with
 `$CAKE_DATA_DIR/cake.YYYY-MM-DD.log` or `~/.cache/cake/cake.YYYY-MM-DD.log`.
+
+### Compaction and context projection
+
+Judge context growth from the active projection, not raw file size: compare the
+latest checkpoint's summary and retained tail with later history, retired vs
+retained counts, and whether pins kept oversized content. Inspect raw
+pre-checkpoint history for tool/instruction findings but do not report it as
+current context bloat. Use checkpoint and lifecycle metadata for compaction
+cost and behavior: `estimated_input` before/after and basis, `summary_time_ms`
+and start-to-end timing, `summary_usage` and per-attempt `turn_usage` cache
+hits, repeated checkpoints in one task, and failed, skipped, or interrupted
+attempts (a successful task can include them). Treat missing summary usage or
+timing as not recorded - never as zero or a cache miss - and do not paste
+checkpoint summaries or retained content into the report. Metadata-only recipes
+are in `reference/jq-recipes.md`.
 
 ### Vanished uncommitted work
 
@@ -298,13 +466,32 @@ jq -r '.type' "$SESSION" | sort | uniq -c                   # shape of the sessi
 jq 'select(.type == "task_complete") | {task_id, subtype, is_error, duration_ms, turn_count, tool_call_count, result, error, usage, permission_denials}' "$SESSION"
 tail -5 "$SESSION" | jq '.'                                 # how it ended
 
-# Usage reconciliation: per-attempt turn_usage vs task_complete.usage
-jq -s 'map(select(.task_id != null)) | group_by(.task_id) | map({
-  task_id: .[0].task_id,
-  attempts: (map(select(.type == "turn_usage")) | length),
-  turn_usage_total: (map(select(.type == "turn_usage") | .usage.total_tokens) | add // 0),
-  task_complete_total: (map(select(.type == "task_complete") | .usage.total_tokens) | add // null)
-})' "$SESSION"
+# Usage reconciliation once: all turn_usage (including compaction) vs task_complete.usage
+jq -s 'map(select(.task_id != null)) | group_by(.task_id) | map(
+  . as $rows
+  | ($rows | map(select(.type == "turn_usage"))) as $usage
+  | {
+      task_id: $rows[0].task_id,
+      attempts: ($usage | length),
+      compaction_attempts: ($usage | map(select(.purpose == "compaction")) | length),
+      main_total: ($usage | map(select((.purpose // "main") != "compaction") | .usage.total_tokens) | add // 0),
+      compaction_total: ($usage | map(select(.purpose == "compaction") | .usage.total_tokens) | add // 0),
+      turn_usage_total: ($usage | map(.usage.total_tokens) | add // 0),
+      task_complete_total: ($rows | map(select(.type == "task_complete") | .usage.total_tokens) | add // null)
+    })' "$SESSION"
+
+# Latest durable checkpoint metadata only (no summary or retained content)
+jq -c 'select(.type == "compaction") | {checkpoint_id, task_id, timestamp, trigger,
+  estimated_input, summary_usage, summary_time_ms,
+  retained_count: (.retained | length)}' "$SESSION" | tail -1
+
+# Compaction failures and end-only skips (metadata only)
+jq -c 'select(.type == "compaction_end" and .status != "committed") | {
+  checkpoint_id, task_id, trigger, status, failure_class,
+  estimated_before_tokens, estimated_after_tokens, basis, reason
+}' "$SESSION"
+# Full lifecycle join, timings, attempts, cache hits and projection counts:
+# reference/jq-recipes.md > Compaction Checkpoints and Lifecycle
 ```
 
 For the full jq cookbook (orphan detection, repeated-call signals, log/telemetry
@@ -313,8 +500,10 @@ correlation, conversation searches, hook-event queries) see
 
 ## Checklist
 
-- [ ] Located and read the session (header is `session_meta`, `format_version: 4`)
+- [ ] Located and read the session (header `session_meta` v4, or legacy `session_start` v2 / `init` v3 read-only)
 - [ ] Segmented by `task_start`/`task_complete`; identified the original tasks
+- [ ] Separated the active projection (latest `compaction`, retained tail, prompt prefix, later history) from raw audit history
+- [ ] Checked compaction lifecycle shapes and reconciled inclusive usage once without counting summary attempts as context
 - [ ] Traced tool calls and results, correlated by `call_id`
 - [ ] Reviewed reasoning by `content`, not `summary`
 - [ ] Reviewed `prompt_context` for AGENTS.md, skills, env, cwd, date
