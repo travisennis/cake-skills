@@ -34,8 +34,11 @@ directories):
 cd ~/Projects/cake-skills && just link
 ```
 
-Both are wrapped as `just install` (copy) and `just link` (symlink). Verify with
-`cake debug skills`, which lists the discovered skills and any diagnostics.
+Both are wrapped as `just install` (copy) and `just link` (symlink). `just link`
+exits 1 if a destination under `~/.agents/skills/` already exists as a real
+directory and leaves that directory untouched. Run `just install` to refresh
+those copies, or remove them before linking. Verify with `cake debug skills`,
+which lists the discovered skills and any diagnostics.
 
 Project skills in a repo's `.agents/skills/` take precedence over these user
 skills when names collide. Point cake at a skills root instead of installing by
