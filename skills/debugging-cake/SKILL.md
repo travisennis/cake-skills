@@ -359,6 +359,110 @@ session:
 grep -Hn "$SESSION_ID" "$LOG_DIR"/cake.*.log
 ```
 
+### 4e. Native compaction failures
+
+Use this path for a context-pressure or safety-limit stop, a missing checkpoint,
+or a summary that did not commit. `cake debug session` remains authoritative
+for liveness, artifact completeness, and task outcome; it does not list the
+compaction lifecycle records. Confirm task outcome separately from compaction
+status:
+
+```bash
+cake debug session "$SESSION_ID" --json |
+  jq '{state:.summary.state, diagnosis_complete:.summary.diagnosis_complete,
+       tasks:[.data.tasks[] | {task_id, state, termination, is_error}],
+       checks:[.checks[] | select(.status != "ok") | {id, status, message}]}'
+```
+
+A successful task can contain failed, skipped, or cancelled compaction attempts:
+the optional task-end attempt runs after the answer and before `task_complete`.
+A safety-limit or overflow failure can instead stop the task before its next
+provider request. Do not infer either result from the other.
+
+Read only compaction metadata from the session JSONL and telemetry sidecar.
+Never select `compaction.summary`, `compaction.retained`, raw provider error
+text, or other record bodies:
+
+```bash
+SESSION="$LATEST"
+jq -c 'select(.type == "compaction_start" or .type == "compaction"
+              or .type == "compaction_end")
+  | if .type == "compaction" then
+      {type, checkpoint_id, task_id, trigger, timestamp,
+       before_tokens: .estimated_input.before_tokens,
+       after_tokens: .estimated_input.after_tokens,
+       basis: .estimated_input.basis,
+       summary_usage, summary_time_ms, retained_count: (.retained | length)}
+    elif .type == "compaction_end" then
+      {type, checkpoint_id, task_id, trigger, timestamp, status, failure_class,
+       estimated_before_tokens, estimated_after_tokens, basis,
+       retired_count, retained_count, reason}
+    else
+      {type, checkpoint_id, task_id, trigger, timestamp,
+       estimated_before_tokens, context_window, summary_instruction_version}
+    end' "$SESSION"
+
+jq -c 'select(.type == "turn_usage" and .purpose == "compaction")
+  | {task_id, compaction_id, summary_step, attempt, terminal_class,
+     usage_presence, usage, timestamp}' "$SESSION"
+
+if [ -f "$TELEMETRY" ]; then
+  jq -c 'select(.type == "api_attempt" and .purpose == "compaction")
+    | {timestamp, turn_index, attempt, compaction_id, summary_step,
+       request_ms, parse_ms, total_ms, status_code, terminal_class,
+       usage_presence, model, error_present: (.error != null)}' "$TELEMETRY"
+else
+  echo "Telemetry sidecar not found: $TELEMETRY" >&2
+fi
+```
+
+Join records by `checkpoint_id`; summary-purpose `turn_usage` and telemetry
+`api_attempt` records join it through `compaction_id`. Multiple summary attempts
+can belong to one checkpoint, and one task can contain multiple attempts.
+`task_complete.usage` already includes compaction attempts, so never add
+`summary_usage` or summary-purpose `turn_usage` on top. Missing `summary_usage`,
+`summary_time_ms`, or cache fields mean not recorded, never zero or a proven
+cache miss.
+
+Read `compaction_end` by `status`, then `failure_class`:
+
+| Evidence | Meaning |
+| --- | --- |
+| `status: "committed"` | Checkpoint persisted and active; its `compaction_end` follows the `compaction` record. |
+| `status: "failed"`, `failure_class: "timeout"` | Summary exhausted its share of `summary_timeout_secs` (half for best-effort mid-task, with no immediate retry). A telemetry attempt cancelled at the deadline can carry `terminal_class: "cancelled"`; the lifecycle record classifies the operation. |
+| `status: "failed"`, `failure_class: "over_budget"` | Visible summary text exceeded `summary_tokens`; rejected, never truncated, with at most one corrective request. The bounded `reason` may report estimated size and target, never summary text. |
+| `status: "failed"`, other `failure_class` | `provider_error`, `tool_call_markup`, `incomplete`, `unsupported`, `limit_exceeded`, or `other`. Candidate validation failure omits `failure_class` and uses `candidate validation failed` as the reason. |
+| `status: "no_fit"` | End-only record: no start, checkpoint, or summary call. Pinned or incomplete content, or the minimum reduction, prevented a fit. |
+| `status: "no_op"` | End-only record: no start, checkpoint, or summary call. Nothing useful was available to retire; a healthy threshold skip. A below-trigger check writes nothing. |
+| Cancellation | Not a `compaction_end` status. An interrupt or disconnect during optional task-end compaction drops the summary before commit and can leave a start without an end and no checkpoint while the answer and successful task outcome survive. Safety, overflow, and mid-task cancellation are not swallowed: they stop before sending another request and surface an error. |
+| Incomplete operation | A start without an end, or a durable checkpoint without a committed end, is valid for cancellation, a killed writer, or an external manual checkpoint; the checkpoint is active as soon as appended, and a new task or checkpoint abandons an unfinished operation. A committed end without its start/checkpoint, a second checkpoint for one id, or a non-committed end after a checkpoint is corrupt. |
+| Persistence failure | A checkpoint append failure leaves no checkpoint, no activation, and no end, and is fatal; a fault after the `compaction` record exists cannot undo it. Check `cake debug session` artifact health and logs; never edit or truncate the session. |
+
+**Continue or stop.** Below the derived safety limit, the mid-task line is
+best-effort: timeout, over-budget output, provider failure, no-fit, no-op, or
+validation failure keeps full active history and continues the same task and
+pending request automatically. Further mid-task attempts are suppressed until
+the projection grows by at least `max(mid_task / 10, 1)`; task completion clears
+suppression, and the evidence survives resume. At or above safety, Cake must
+commit a checkpoint before sending: failure, no-fit/no-op skip, or cancellation
+stops safely before any provider request, preserves raw history, and rechecks
+on resume. Provider pressure (`trigger: "overflow"`) allows at most one bounded
+overflow checkpoint and retry per invocation; repeated pressure or failure
+stops with a context-pressure error and never resends the unchanged request.
+Optional task-end failure preserves the answer and successful outcome and
+retries before the next task's first request, including after resume.
+
+Older hard-stop builds treated legacy `hard_tokens`, `hard_percent`, and
+`hard_limit_*` settings as a pre-request hard stop; current builds map them to
+the best-effort mid-task line, and only the derived safety line is mandatory.
+Check `cake debug config --json | jq '.data.settings.compaction'` for the
+resolved `strategy`, `effective` soft/mid-task/safety lines, and
+`validation_error`. A build without `strategy`/`effective` compaction fields
+predates adaptive scheduling; a stop at its configured hard line is old
+hard-stop behavior, not an automatic-continuation failure.
+Route threshold, strategy, or model changes to `configuring-cake`; route full
+lifecycle, projection, usage, or cache analysis to `analyzing-cake-sessions`.
+
 ## Step 5: Why `None` happens
 
 `None` or empty output almost always means **no completed assistant result was
@@ -467,5 +571,9 @@ user skill root (`~/.agents/skills`) are readable too; `<config>/AGENTS.md` and
 
 - Full session review, quality scoring, or setup/cake improvement
   recommendations -> `analyzing-cake-sessions`.
+- Deep compaction lifecycle, projection, usage, or cache analysis ->
+  `analyzing-cake-sessions`.
+- Compaction thresholds, strategy, or summarizer settings ->
+  `configuring-cake`.
 - `Operation not permitted (os error 1)` or other sandbox denials ->
   `debugging-cake-sandbox`.
