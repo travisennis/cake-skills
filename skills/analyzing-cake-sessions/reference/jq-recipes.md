@@ -154,31 +154,54 @@ configures a context window and `usage_presence` is `complete`; partial or
 legacy records omit them, and a missing field means "not measured", not zero.
 Newer records also carry `usage_presence` (`complete` or `partial`) and provider
 identity (`model`, `response_model`, `provider_request_id`); tolerate their
-absence, as well as absent optional cache-write detail
-(`input_tokens_details.cache_write_tokens`). Never infer a cache miss from
-missing usage or an absent cache detail. `cake usage` sums
-`task_complete.usage` once and never adds `turn_usage` or `summary_usage`.
+absence. Optional usage detail counters (`input_tokens_details.cached_tokens`,
+`cache_write_tokens`, `output_tokens_details.reasoning_tokens`) are omitted
+when the provider did not report them; on newer records a present `0` is a
+measured zero. Older records may store numeric zero placeholders for omitted
+details, so a zero in an older aggregate is unknown unless the original
+provider shape is known. Never default an absent detail to zero, compute a
+cache-hit rate from it, or infer a cache miss from missing usage. `cake usage`
+sums `task_complete.usage` once and never adds `turn_usage` or `summary_usage`.
 
 ## Compaction Checkpoints and Lifecycle
 
 All recipes below are metadata-only: they project named fields and never print a
 checkpoint's `summary` text or `retained` payload (only `.retained | length`).
-Lifecycle records join by `checkpoint_id`; summary-purpose `turn_usage` joins by
-`compaction_id` (same UUID) with `purpose: "compaction"` and `summary_step`.
-External checkpoints written by `cake sessions checkpoint` have
-`trigger: "manual"` and no lifecycle records; they may omit `summary_usage` and
-`summary_time_ms`. Older records may omit newer fields; absence means not
-recorded or not measured, not zero or a cache miss. Only the latest `compaction`
-record in physical file order is the active projection; every earlier checkpoint
-remains in raw history and in the operation table below. A session with no
-checkpoint - including every legacy format 2/3 session - yields empty checkpoint
-metadata and counts rather than an error.
+Lifecycle records join by `checkpoint_id`; summary-purpose `turn_usage` and
+telemetry `api_attempt` join by `compaction_id` (same UUID) with
+`purpose: "compaction"` and `summary_step`. External checkpoints written by
+`cake sessions checkpoint` have `trigger: "manual"` and no lifecycle records;
+they may omit `summary_usage` and `summary_time_ms`. Older records may omit
+newer fields: `cause`, effective `strategy`, `strategy_fallback`,
+`summary_target_tokens`, `estimated_after_tokens`, `estimated_reduction_tokens`,
+`estimated_summary_tokens`, `elapsed_ms`, `first_token_ms`, and usage detail
+counters/markers. Absence means not recorded or not observed, not zero, and
+never a cache miss; do not infer `cause` or `strategy` when absent. Raw records
+omit `strategy_fallback` when false, so absent/false means no fallback only
+when `strategy` is recorded; with no strategy it is unknown.
+Only the latest `compaction` record in physical file order is the active
+projection; every earlier checkpoint remains in raw history and in the
+operation table below. A session with no checkpoint - including every legacy
+format 2/3 session - yields empty checkpoint metadata and counts rather than
+an error.
 
 ```bash
+# Structured diagnostic when the build supports it (read-only, metadata only;
+# operations include cause/strategy/timing, observed attempts, retry_state,
+# and simulated projection decisions with unavailable_live_state)
+if cake debug --help 2>/dev/null | grep -Eq '^[[:space:]]+compaction([[:space:]]|$)'; then
+  SESSION_ID="$(head -1 "$SESSION" | jq -r '.session_id')"
+  cake debug compaction --session "$SESSION_ID" --json |
+    jq '.data.session | {hydration, operations, observed, retry_state, projection}'
+else
+  echo "cake debug compaction unavailable; use raw metadata recipes below" >&2
+fi
+
 # Latest durable checkpoint metadata only (physical order; no summary/retained)
 jq -c 'select(.type == "compaction") | {
   checkpoint_version, checkpoint_id, task_id, timestamp, trigger,
-  model, summary_instruction_version,
+  cause, strategy, strategy_fallback, model, summary_instruction_version,
+  summary_target_tokens, estimated_summary_tokens,
   estimated_input, summary_usage, summary_time_ms,
   retained_count: (.retained | length)
 }' "$SESSION" | tail -1
@@ -245,9 +268,10 @@ jq -s -c '
     end
 ' "$SESSION"
 
-# One metadata row per compaction operation: shape, status/failure class,
-# elapsed start-to-end time, before/after estimates, attempt count, cache and
-# summary stage time (no summary/retained content)
+# One metadata row per compaction operation: shape, cause/effective strategy
+# and fallback, status/failure class, recorded elapsed and derived wall time,
+# before/after estimates, attempts, cache presence and summary stage time
+# (no summary/retained content)
 jq -s -c '
   def epoch_ms:
     capture("^(?<base>[^.]+)(?:\\.(?<frac>[0-9]+))?Z$") as $m
@@ -256,25 +280,34 @@ jq -s -c '
   map(
     if .type == "compaction_start" then
       {id: .checkpoint_id, kind: "start", task_id, timestamp, trigger,
-       before_tokens: .estimated_before_tokens, context_window,
+       cause, strategy, strategy_fallback,
+       before_tokens: .estimated_before_tokens,
+       after_tokens: .estimated_after_tokens,
+       reduction_tokens: .estimated_reduction_tokens,
+       context_window, summary_target_tokens,
        summary_instruction_version}
     elif .type == "compaction" then
       {id: .checkpoint_id, kind: "checkpoint", task_id, timestamp, trigger,
-       estimated_input, summary_usage, summary_time_ms,
+       cause, strategy, strategy_fallback,
+       estimated_input, summary_target_tokens, estimated_summary_tokens,
+       summary_usage, summary_time_ms,
        model, summary_instruction_version,
        retained_count: (.retained | length)}
     elif .type == "compaction_end" then
       {id: .checkpoint_id, kind: "end", task_id, timestamp, trigger,
-       status, estimated_before_tokens, estimated_after_tokens, basis,
-       retired_count, retained_count, failure_class, reason}
+       cause, strategy, strategy_fallback,
+       status, estimated_before_tokens, estimated_after_tokens,
+       estimated_reduction_tokens, basis, retired_count, retained_count,
+       summary_target_tokens, estimated_summary_tokens, elapsed_ms,
+       failure_class, reason}
     elif .type == "turn_usage" and .purpose == "compaction" then
       {id: .compaction_id, kind: "attempt", task_id, timestamp,
        summary_step, turn, attempt, terminal_class, usage_presence,
        input_tokens: .usage.input_tokens,
-       cached_tokens: (.usage.input_tokens_details.cached_tokens // 0),
-       cache_write_tokens: (.usage.input_tokens_details.cache_write_tokens // 0),
+       cached_tokens: .usage.input_tokens_details.cached_tokens,
+       cache_write_tokens: .usage.input_tokens_details.cache_write_tokens,
        output_tokens: .usage.output_tokens,
-       reasoning_tokens: (.usage.output_tokens_details.reasoning_tokens // 0),
+       reasoning_tokens: .usage.output_tokens_details.reasoning_tokens,
        total_tokens: .usage.total_tokens}
     else empty end
   )
@@ -302,23 +335,48 @@ jq -s -c '
             else "attempt_only" end
           ),
           trigger: ($checkpoint.trigger // $end.trigger // $start.trigger),
+          cause: ($end.cause // $checkpoint.cause // $start.cause),
+          strategy: ($end.strategy // $checkpoint.strategy // $start.strategy),
+          strategy_fallback: (
+            if ([$end, $checkpoint, $start] | any(. != null and .strategy_fallback == true)) then true
+            elif (($end.strategy // $checkpoint.strategy // $start.strategy) != null) then false
+            else null end
+          ),
           status: $end.status,
           failure_class: $end.failure_class,
           before_tokens: ($checkpoint.estimated_input.before_tokens // $end.estimated_before_tokens // $start.before_tokens),
-          after_tokens: ($checkpoint.estimated_input.after_tokens // $end.estimated_after_tokens),
+          after_tokens: ($checkpoint.estimated_input.after_tokens // $end.estimated_after_tokens // $start.after_tokens),
+          reduction_tokens: (
+            $end.estimated_reduction_tokens // $start.reduction_tokens
+            // (if $checkpoint != null then
+                  ($checkpoint.estimated_input.before_tokens - $checkpoint.estimated_input.after_tokens)
+                else null end)
+          ),
           basis: ($checkpoint.estimated_input.basis // $end.basis),
           retired_count: $end.retired_count,
           retained_count: ($checkpoint.retained_count // $end.retained_count),
+          context_window: $start.context_window,
+          summary_target_tokens: ($end.summary_target_tokens // $checkpoint.summary_target_tokens // $start.summary_target_tokens),
+          estimated_summary_tokens: ($end.estimated_summary_tokens // $checkpoint.estimated_summary_tokens),
           summary_attempts: ($attempts | length),
           summary_steps: ($attempts | map(.summary_step) | unique),
-          elapsed_ms: (
+          recorded_elapsed_ms: $end.elapsed_ms,
+          wall_elapsed_ms: (
             if $start != null and $end != null then
               (($end.timestamp | epoch_ms) - ($start.timestamp | epoch_ms))
             else null end
           ),
           summary_time_ms: $checkpoint.summary_time_ms,
           summary_usage: $checkpoint.summary_usage,
-          attempt_cached_tokens: ($attempts | map(.cached_tokens) | add // 0),
+          attempt_cached_tokens: (
+            if ($attempts | length) == 0 then null
+            elif ($attempts | all(.cached_tokens != null)) then
+              ($attempts | map(.cached_tokens) | add)
+            else null end
+          ),
+          attempts_missing_cache_detail: (
+            $attempts | map(select(.cached_tokens == null)) | length
+          ),
           reason: $end.reason
         }
   )
@@ -326,7 +384,8 @@ jq -s -c '
 
 # Committed checkpoint before/after estimates and reduction (estimates only)
 jq -c 'select(.type == "compaction") | {
-  checkpoint_id, task_id, timestamp, trigger,
+  checkpoint_id, task_id, timestamp, trigger, cause, strategy,
+  strategy_fallback, summary_target_tokens, estimated_summary_tokens,
   before_tokens: .estimated_input.before_tokens,
   after_tokens: .estimated_input.after_tokens,
   basis: .estimated_input.basis,
@@ -341,35 +400,90 @@ jq -c 'select(.type == "compaction") | {
 }' "$SESSION"
 
 # Summary-purpose provider attempts: compaction_id, task, step, attempt, class,
-# presence, input, cached input, cache-write, cache-hit %, output, reasoning,
-# total (metadata only)
+# presence, input, cached input (or unknown), cache-write (or unknown),
+# cache-hit % (only when reported), output, reasoning (or unknown), total
+# (metadata only)
 jq -r 'select(.type == "turn_usage" and .purpose == "compaction")
+  | (.usage.input_tokens_details.cached_tokens) as $cached
+  | (.usage.output_tokens_details.reasoning_tokens) as $reasoning
   | [.compaction_id, .task_id, (.summary_step // 0), (.attempt // 1),
      (.terminal_class // "completed"), (.usage_presence // "unknown"),
-     .usage.input_tokens, (.usage.input_tokens_details.cached_tokens // 0),
-     (.usage.input_tokens_details.cache_write_tokens // 0),
-     (if .usage.input_tokens > 0 then
-        (((.usage.input_tokens_details.cached_tokens // 0) * 1000
-          / .usage.input_tokens) | floor) / 10
-      else null end),
-     .usage.output_tokens, (.usage.output_tokens_details.reasoning_tokens // 0),
+     .usage.input_tokens, ($cached // "unknown"),
+     (.usage.input_tokens_details.cache_write_tokens // "unknown"),
+     (if $cached == null then "unknown"
+      elif .usage.input_tokens > 0 then
+        (((($cached * 1000 / .usage.input_tokens) | floor) / 10) | tostring)
+      else "n/a" end),
+     .usage.output_tokens, ($reasoning // "unknown"),
      .usage.total_tokens] | @tsv' "$SESSION"
 
-# Committed checkpoint summary cache reuse and stage time (metadata only)
+# Committed checkpoint summary cache reuse and stage time (metadata only).
+# cached_tokens_reported/reasoning_tokens_reported: true=reported,
+# false=unreported (flat counter is a placeholder), absent=unknown legacy.
 jq -r 'select(.type == "compaction" and .summary_usage != null)
+  | .summary_usage as $u
   | [.checkpoint_id, .task_id, (.summary_time_ms // "-"),
-     .summary_usage.input_tokens, .summary_usage.cached_tokens,
-     (if .summary_usage.input_tokens > 0 then
-        (((.summary_usage.cached_tokens * 1000 / .summary_usage.input_tokens) | floor) / 10)
-      else null end),
-     .summary_usage.output_tokens, .summary_usage.reasoning_tokens,
-     .summary_usage.summary_visible_tokens, .summary_usage.total_tokens] | @tsv' "$SESSION"
+     $u.input_tokens, $u.cached_tokens,
+     (if $u.cached_tokens_reported == true then
+        (if $u.input_tokens > 0 then
+           (((($u.cached_tokens * 1000 / $u.input_tokens) | floor) / 10) | tostring)
+         else "n/a" end)
+      elif $u.cached_tokens_reported == false then "unreported"
+      else "unknown" end),
+     $u.output_tokens, $u.reasoning_tokens,
+     (if $u.reasoning_tokens_reported == true then "reported"
+      elif $u.reasoning_tokens_reported == false then "unreported"
+      else "unknown" end),
+     $u.summary_visible_tokens, $u.total_tokens] | @tsv' "$SESSION"
+
+# Compaction attempts grouped by cause, effective strategy/fallback, status and
+# failure class (unknown labels preserve records that predate the fields)
+jq -s -r '
+  map(select(.type == "compaction_end"))
+  | group_by([
+      (.cause // "unknown"),
+      (.strategy // "unknown"),
+      (if .strategy == null then null else (.strategy_fallback // false) end),
+      .status,
+      (.failure_class // "-")
+    ])
+  | map({
+      cause: (.[0].cause // "unknown"),
+      strategy: (.[0].strategy // "unknown"),
+      strategy_fallback: (
+        if .[0].strategy == null then null else (.[0].strategy_fallback // false) end
+      ),
+      status: .[0].status,
+      failure_class: .[0].failure_class,
+      count: length
+    })
+  | .[] | [.cause, .strategy, (.strategy_fallback|tostring), .status,
+           (.failure_class // "-"), (.count|tostring)] | @tsv
+' "$SESSION"
+
+# Summary attempt timing from the telemetry sidecar. first_token_ms is optional:
+# "unobserved" for non-streaming requests (including transcript summaries) and
+# streams without text deltas; 0 is a valid sub-millisecond observation.
+SESSION_ID="$(head -1 "$SESSION" | jq -r '.session_id')"
+TELEMETRY="${TELEMETRY:-${CAKE_DATA_DIR:-$HOME/.cache/cake}/session-telemetry/$SESSION_ID.ndjson}"
+if [ -f "$TELEMETRY" ]; then
+  jq -r 'select(.type == "api_attempt" and .purpose == "compaction")
+    | [.compaction_id, (.summary_step // "-"), (.turn_index|tostring),
+       (.attempt|tostring), (.terminal_class // "completed"),
+       (.request_ms|tostring), (.parse_ms|tostring), (.total_ms|tostring),
+       (if .first_token_ms == null then "unobserved" else (.first_token_ms|tostring) end),
+       (if .first_token_ms == null then "-" else ((.total_ms - .first_token_ms)|tostring) end),
+       (.status_code // "-"), (.usage_presence // "unknown")] | @tsv' "$TELEMETRY"
+else
+  echo "Telemetry sidecar not found: $TELEMETRY" >&2
+fi
 
 # Failed and skipped end records (reason is bounded audit metadata)
 jq -c 'select(.type == "compaction_end" and .status != "committed") | {
-  checkpoint_id, task_id, trigger, status, failure_class,
-  estimated_before_tokens, estimated_after_tokens, basis,
-  retired_count, retained_count, reason, timestamp
+  checkpoint_id, task_id, trigger, cause, strategy, strategy_fallback,
+  status, failure_class, estimated_before_tokens, estimated_after_tokens,
+  estimated_reduction_tokens, basis, retired_count, retained_count,
+  summary_target_tokens, estimated_summary_tokens, elapsed_ms, reason, timestamp
 }' "$SESSION"
 
 # End status and failure-class counts
@@ -423,8 +537,44 @@ failed operations can have summary attempts with a `compaction_id` and no
 checkpoint. `summary_usage` on a committed checkpoint aggregates its summary
 attempts; `summary_time_ms` is the summary-stage wall time and may exist with
 file or command summarizers that have no `summary_usage`. Both may be absent on
-older or external checkpoints. An absent `summary_usage`, `summary_time_ms`, or
-optional cache detail means not recorded, never zero or a proven cache miss.
+older or external checkpoints. `recorded_elapsed_ms` is `compaction_end.elapsed_ms`
+(operation time); `wall_elapsed_ms` is derived from start/end timestamps when
+both exist; `summary_time_ms` is summary-stage time. `cause` and effective
+`strategy` are null on records that predate the fields (or for end-only skips
+with no summary call); `strategy_fallback` is null when no strategy was
+recorded, false when a strategy recorded no fallback, and true when fallback
+occurred. `reduction_tokens` uses the recorded estimate when present and
+otherwise derives it from checkpoint estimates; it is an estimate, not observed
+provider input. `attempt_cached_tokens` is null unless every attempt reported
+cache detail, and `attempts_missing_cache_detail` counts absent details.
+
+`summary_usage.cached_tokens_reported` and `reasoning_tokens_reported` separate
+a reported zero (`true`) from an unreported detail (`false`, with a placeholder
+flat counter) and an older/supplied record without markers (`null`) - cache-hit
+percentages are computed only when reported. Per-attempt `turn_usage` and
+`api_attempt` detail counters are omitted when unreported; on newer records a
+present `0` is measured zero, while older records may carry numeric zero
+placeholders whose availability is unknown. In
+telemetry, `first_token_ms` is absent when unobserved (non-streaming request or
+stream without text delta) and can be `0` for a sub-millisecond observation;
+remaining generation is `total_ms - first_token_ms`. An absent `summary_usage`,
+`summary_time_ms`, `elapsed_ms`, `first_token_ms`, cache/reasoning detail, or
+marker means not recorded or not observed, never zero or a proven cache miss.
+
+The structured `cake debug compaction --session <UUID> --json` report merges
+these records without locking or mutating the session and never includes
+prompt, summary, payload, or credential text. Its `operations[].status` is
+synthesized (`committed`, `failed`, `no_op`, `no_fit`, `checkpoint_only`,
+`checkpoint_without_end`, `started_without_end`) alongside `recorded_status`
+and `incomplete`; `observed` carries `main_usage_after_latest_checkpoint` and
+summary `turn_usage` attempts; `retry_state` carries persisted retry evidence
+(legacy records without `cause` use the task-end position heuristic). Its
+`projection` is a simulated current planning view (`estimate_basis:
+"content_class"`) whose `decisions[].status` is `prepared`, `no_op`, `no_fit`,
+or `error`; live prompt prefix, tool-schema tokens, cached tool-output
+projections, invocation-time pins, image consumption, and pending request shape
+are unavailable and listed in `unavailable_live_state`. Keep those simulated
+decisions separate from recorded operation metadata and provider usage.
 
 ## Conversation
 

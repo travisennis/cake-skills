@@ -248,7 +248,23 @@ message/tool events, and leaves rebuilding the projection to the consumer.
 `compaction_end` by `checkpoint_id`; summary-purpose `turn_usage` records join
 the same operation through `compaction_id` (same UUID) and `summary_step`
 (1-based logical summary request). All records carry `task_id`; `trigger` is
-`threshold`, `overflow`, or `manual`.
+`threshold`, `overflow`, or `manual`. Automatic records also carry optional
+`cause` (`task_end`, `pre_request_retry`, `mid_task`, `safety`, `overflow`),
+effective `strategy` (`continuation` or `transcript`), `strategy_fallback`,
+`summary_target_tokens`, estimates (`estimated_after_tokens`,
+`estimated_reduction_tokens`, `estimated_summary_tokens`), and `elapsed_ms`.
+Older records and external checkpoints omit these fields; absence means
+unknown, not zero, and do not infer a cause from file position.
+`strategy_fallback: true` records a fallback to transcript; with a recorded
+strategy, absent/false means no fallback, while a record without `strategy` has
+unknown effective strategy. `elapsed_ms` on `compaction_end` is recorded
+operation time; `summary_time_ms` on the checkpoint is summary-stage time.
+`cake debug compaction --session <UUID> --json` (when the build has the
+command) reads the same records without locking or mutating and returns
+`data.session.{operations,observed,retry_state,projection}` plus
+`unavailable_live_state`; recorded fields are `null` when absent, and
+`projection.decisions` are simulated preparation decisions from stored content
+(`content_class` estimate), not observations.
 
 - **Committed:** `compaction_start`, any summary-purpose `turn_usage` records,
   one `compaction`, then a `compaction_end` with `status: "committed"`. A
@@ -294,10 +310,26 @@ cached input, output, hidden reasoning, visible output, total) and
 `summary_time_ms` records summary-stage wall time. Both fields may be absent on
 older or external checkpoints; `summary_usage` is also absent when the
 summarizer made no model call (including file or command summarizers), and
-`summary_time_ms` is absent when the summary stage was not measured. Missing
-`purpose` on old records means main; missing `usage_presence`, budget fields,
-`summary_usage`, `summary_time_ms`, or optional cache-write detail means not
-reported/recorded, not zero, and never proves a cache miss. `cake usage` sums
+`summary_time_ms` is absent when the summary stage was not measured. Optional
+usage detail counters (`input_tokens_details.cached_tokens`,
+`cache_write_tokens`, `output_tokens_details.reasoning_tokens`) are omitted
+when the provider did not report them; on newer records a present `0` is a
+measured zero, while older records may carry numeric zero placeholders whose
+availability is unknown. `summary_usage` adds `cached_tokens_reported` and
+`reasoning_tokens_reported`:
+`true` means the detail was reported, `false` means unreported (the flat counter
+is a placeholder), and absent/null means an older record or one supplied
+without markers (unknown). Compute cache-hit percentages only from reported
+values. Summary-purpose `turn_usage` and telemetry `api_attempt` attempts carry
+`purpose: "compaction"`, `compaction_id`, and `summary_step`; `api_attempt`
+timing is `request_ms` (start to headers), `parse_ms` (headers to parsed body;
+0 if headers never arrived), `total_ms` (start to terminal record), and optional
+`first_token_ms` (start to first observed assistant text delta; absent for
+non-streaming requests and streams without text, not zero; `0` is valid, and
+remaining generation is `total_ms - first_token_ms`). Missing `purpose` on old
+records means main; missing `usage_presence`, budget fields, `summary_usage`,
+timing, cache/reasoning details, or detail markers means not reported or not
+observed, never zero, and never proves a cache miss. `cake usage` sums
 `task_complete.usage` once and never adds `turn_usage` or `summary_usage`.
 
 ## Phase 3: Segment tasks and reconstruct flow
@@ -318,7 +350,9 @@ reported/recorded, not zero, and never proves a cache miss. `cake usage` sums
 - A compaction operation's records belong to the task named by their `task_id`;
   a task-end compaction appears before that task's `task_complete`. Check the
   task outcome separately from compaction status: a successful task can still
-  contain failed, skipped, or interrupted compaction attempts.
+  contain failed, skipped, or interrupted compaction attempts. Attribute each
+  operation by recorded `cause`, effective `strategy`/`strategy_fallback`, and
+  timing when present; absent fields on older records are unknown.
 - Flag trailing tasks without `task_complete`, incomplete assistant messages,
   malformed final records, abrupt endings.
 - Correlate every `function_call` with its `function_call_output` by `call_id`.
@@ -381,11 +415,18 @@ latest checkpoint's summary and retained tail with later history, retired vs
 retained counts, and whether pins kept oversized content. Inspect raw
 pre-checkpoint history for tool/instruction findings but do not report it as
 current context bloat. Use checkpoint and lifecycle metadata for compaction
-cost and behavior: `estimated_input` before/after and basis, `summary_time_ms`
-and start-to-end timing, `summary_usage` and per-attempt `turn_usage` cache
-hits, repeated checkpoints in one task, and failed, skipped, or interrupted
-attempts (a successful task can include them). Treat missing summary usage or
-timing as not recorded - never as zero or a cache miss - and do not paste
+cost and behavior: `cause` and effective `strategy`/`strategy_fallback`,
+`estimated_input` before/after and basis, `estimated_reduction_tokens` and
+`estimated_summary_tokens` (estimates), recorded `elapsed_ms`, `summary_time_ms`
+and diagnostic `wall_elapsed_ms`, `summary_usage` and per-attempt `turn_usage` /
+telemetry timing (`request_ms`, `parse_ms`, `total_ms`, and `first_token_ms`
+where observed), cache/reasoning detail presence, repeated checkpoints in one
+task, and failed, skipped, or interrupted attempts (a successful task can
+include them). When available, `cake debug compaction --session <UUID> --json`
+adds persisted `retry_state` and simulated `projection.decisions` with
+`unavailable_live_state`; keep simulated estimates separate from recorded
+observations. Treat missing metadata, summary usage, timing, or cache detail as
+not recorded/unobserved - never as zero or a cache miss - and do not paste
 checkpoint summaries or retained content into the report. Metadata-only recipes
 are in `reference/jq-recipes.md`.
 
@@ -461,6 +502,15 @@ not invent persistent issue trackers.
 ```bash
 SESSION=~/.local/share/cake/sessions/{uuid}.jsonl
 
+# Structured compaction diagnostic when the build supports it (read-only)
+if cake debug --help 2>/dev/null | grep -Eq '^[[:space:]]+compaction([[:space:]]|$)'; then
+  SESSION_ID="$(head -1 "$SESSION" | jq -r '.session_id')"
+  cake debug compaction --session "$SESSION_ID" --json |
+    jq '.data.session | {hydration, operations, observed, retry_state, projection}'
+else
+  echo "cake debug compaction unavailable; use raw metadata recipes below" >&2
+fi
+
 head -1 "$SESSION" | jq '.'                                 # validate header
 jq -r '.type' "$SESSION" | sort | uniq -c                   # shape of the session
 jq 'select(.type == "task_complete") | {task_id, subtype, is_error, duration_ms, turn_count, tool_call_count, result, error, usage, permission_denials}' "$SESSION"
@@ -482,15 +532,19 @@ jq -s 'map(select(.task_id != null)) | group_by(.task_id) | map(
 
 # Latest durable checkpoint metadata only (no summary or retained content)
 jq -c 'select(.type == "compaction") | {checkpoint_id, task_id, timestamp, trigger,
-  estimated_input, summary_usage, summary_time_ms,
+  cause, strategy, strategy_fallback, summary_target_tokens,
+  estimated_summary_tokens, estimated_input, summary_usage, summary_time_ms,
   retained_count: (.retained | length)}' "$SESSION" | tail -1
 
 # Compaction failures and end-only skips (metadata only)
 jq -c 'select(.type == "compaction_end" and .status != "committed") | {
-  checkpoint_id, task_id, trigger, status, failure_class,
-  estimated_before_tokens, estimated_after_tokens, basis, reason
+  checkpoint_id, task_id, trigger, cause, strategy, strategy_fallback,
+  status, failure_class, estimated_before_tokens, estimated_after_tokens,
+  estimated_reduction_tokens, basis, summary_target_tokens,
+  estimated_summary_tokens, elapsed_ms, reason
 }' "$SESSION"
-# Full lifecycle join, timings, attempts, cache hits and projection counts:
+# Full lifecycle join, cause/strategy breakdown, timings, attempts, cache
+# presence and projection counts:
 # reference/jq-recipes.md > Compaction Checkpoints and Lifecycle
 ```
 
@@ -504,6 +558,7 @@ correlation, conversation searches, hook-event queries) see
 - [ ] Segmented by `task_start`/`task_complete`; identified the original tasks
 - [ ] Separated the active projection (latest `compaction`, retained tail, prompt prefix, later history) from raw audit history
 - [ ] Checked compaction lifecycle shapes and reconciled inclusive usage once without counting summary attempts as context
+- [ ] Attributed compaction operations by cause and effective strategy/fallback and reviewed recorded timing and observed-vs-estimated fields, treating absent legacy metadata as unknown
 - [ ] Traced tool calls and results, correlated by `call_id`
 - [ ] Reviewed reasoning by `content`, not `summary`
 - [ ] Reviewed `prompt_context` for AGENTS.md, skills, env, cwd, date
