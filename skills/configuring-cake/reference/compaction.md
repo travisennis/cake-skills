@@ -274,19 +274,135 @@ compatibility view (its report also runs independently of `enabled`):
   `preferred_target_tokens`, and `best_effort_timeout_secs` (90s by default).
 - `.data.configuration.strategy` reports `configured`, `static_resolution`,
   `strategy_fallback`, `separate_summarizer_configured`, and
-  `compatibility_rules`.
+  `compatibility_rules`. These are static configuration expectations; runtime
+  records report the concrete effective `strategy` and `strategy_fallback`.
 - `.data.configuration.defaults`, `.limits`, and `.legacy_aliases` report the
   compiled defaults, operational limits, and alias precedence.
-- `.data.scheduling` reports `points`, `recovery_headroom`, `retry_suppression`,
-  `no_fit_and_no_op`, and `automatic_continuation_vs_safe_stop`.
+- `.data.scheduling` reports `points[]` (each with `cause`, `trigger`, `when`,
+  `condition`, `threshold_tokens`, `recovery_target_tokens`, `budget`, `strategy`,
+  `failure_decision`, `retry_suppression`, `client_continuation`, and
+  `cancellation`), `recovery_headroom`, `retry_suppression`, `no_fit_and_no_op`,
+  and `automatic_continuation_vs_safe_stop`.
 - With `--session`, `.data.session` reads one stored session without locking,
   repairing, or mutating it, correlates compaction lifecycle records, and never
-  includes prompt, summary, or payload text.
+  includes prompt, summary, or payload text. Its fields are:
+  - `hydration`: `{attempted, hydrated, error}` for payload blobs.
+  - `operations[]`: one entry per `checkpoint_id`, with `task_id`, `trigger`,
+    optional `cause`, effective `strategy`, `strategy_fallback`, synthesized
+    `status` (`committed`, `failed`, `no_op`, `no_fit`, `checkpoint_only`,
+    `checkpoint_without_end`, `started_without_end`), `recorded_status`,
+    `incomplete`, `start_present`/`checkpoint_present`/`end_present`,
+    timestamps, `estimated_before_tokens`, `estimated_after_tokens`,
+    `estimated_reduction_tokens`, `basis`, `context_window`, `retired_count`,
+    `retained_count`, `summary_target_tokens`, `estimated_summary_tokens`,
+    `summary_instruction_version`, `elapsed_ms`, derived `wall_elapsed_ms`,
+    `summary_time_ms`, `failure_class`, bounded `reason`, `summary_usage`, and
+    `observed_compaction_usage_attempts`. `wall_elapsed_ms` comes from
+    start/end timestamps; `estimated_reduction_tokens` may be derived when a
+    record omits it. Estimates are not provider input measurements.
+  - `observed`: `main_usage_after_latest_checkpoint` (latest complete
+    main-agent `turn_usage` after the latest checkpoint, or `null`) and
+    `compaction_usage_attempts[]` from summary-purpose `turn_usage` records
+    (`checkpoint_id`, `summary_step`, `turn`, `attempt`, `terminal_class`,
+    timestamp, model/response model, `usage_presence`, `usage`), plus
+    `compaction_usage_attempt_count` and a note that attempt timing lives in
+    the telemetry sidecar.
+  - `retry_state`: persisted `pending_optional_retry`, last non-committed
+    optional/mid-task `before` estimates, effective soft/mid-task lines,
+    suppression thresholds, and rule text. Records without `cause` use the
+    task-end position heuristic.
+  - `projection`: simulated current projection with `status` (`ok` or
+    `unavailable`), `error`, `checkpoint_applied`, `estimated_tokens`,
+    `estimate_basis` (`content_class`), `projected_item_count`,
+    `prompt_prefix_record_count`, protected/retirable exchange and record
+    counts, `image_policy`, `decisions[]`, and `unavailable_live_state`.
+    Decision entries carry `cause`, `trigger`, `threshold_tokens`, `recovery`,
+    `applicable`/`applicability_note`, `trigger_reached`, `status` (`prepared`,
+    `no_op`, `no_fit`, `error`), `reason`, before/after/reduction estimates,
+    `basis`, retired/retained record counts, and `summary_target_tokens`.
+    `applicable: false` commonly means no context window is configured. This
+    is a planning estimate, not an observation: live prompt prefix,
+    tool-schema tokens, cached tool-output projections, invocation-time pins,
+    image state, and the pending request shape are unavailable from a stored
+    session (listed in `unavailable_live_state`).
+  - `unavailable_live_state`: repeats those live-state limits.
 
 Diagnostics are independent of `enabled`, so a disabled policy is still
 validated and explained. Policy, window, hydration, projection, and
 incomplete-operation findings are warnings and exit `0`; invalid or missing
-session identity exits `3`; corrupt or unreadable sessions exit `1`.
+session identity exits `3`; corrupt or unreadable sessions exit `1`. Warning
+check ids are `compaction.policy_invalid`, `compaction.window_unavailable`,
+`compaction.session_hydration_failed`, `compaction.projection_unavailable`,
+and `compaction.incomplete_operation`.
+
+```bash
+cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000 --json |
+jq '.data.session | {
+  operations: [.operations[] | {
+    checkpoint_id, task_id, trigger, cause, strategy, strategy_fallback,
+    status, estimated_before_tokens, estimated_after_tokens,
+    estimated_reduction_tokens, elapsed_ms, wall_elapsed_ms, summary_time_ms,
+    failure_class
+  }],
+  retry_state,
+  projection: (.projection | {
+    status, estimate_basis,
+    decisions: [.decisions[] | {cause, status, trigger_reached, applicable}],
+    unavailable_live_state
+  })
+}'
+```
+
+### Lifecycle and telemetry metadata
+
+Compaction lifecycle records carry additive optional metadata; fields absent on
+older records or external checkpoints are unknown, not zero:
+
+- `compaction_start`: `trigger`, `context_window`, `estimated_before_tokens`,
+  `estimated_after_tokens`, `estimated_reduction_tokens`, `cause`,
+  `strategy`, `strategy_fallback`, `summary_target_tokens`, and
+  `summary_instruction_version`.
+- `compaction`: `trigger`, `cause`, `strategy`, `strategy_fallback`,
+  `summary_target_tokens`, `estimated_summary_tokens`, `model`,
+  `estimated_input`, `summary_usage`, `summary_time_ms`, and
+  `summary_instruction_version`.
+- `compaction_end`: `trigger`, `status`, `cause`, `strategy`,
+  `strategy_fallback`, `estimated_before_tokens`, `estimated_after_tokens`,
+  `estimated_reduction_tokens`, `basis`, `retired_count`, `retained_count`,
+  `summary_target_tokens`, `estimated_summary_tokens`, `elapsed_ms`, bounded
+  `reason`, and `failure_class`.
+
+`cause` is one of `task_end`, `pre_request_retry`, `mid_task`, `safety`, or
+`overflow`; manual checkpoints written by `cake sessions checkpoint` have no
+cause. `strategy` records the concrete effective path (`continuation` or
+`transcript`), never `auto`. `strategy_fallback: true` records a fallback to
+transcript; with a recorded strategy, absent/false means no fallback, while an
+older record without `strategy` has unknown strategy and fallback.
+
+Provider measurements live in summary-purpose `turn_usage` and `api_attempt`
+records, which carry `purpose: "compaction"`, `compaction_id`, and
+`summary_step`; join on `compaction_id` (one checkpoint can have several
+attempts and corrective steps). `api_attempt` timings are `request_ms`
+(start to response headers), `parse_ms` (headers to parsed response body; 0
+when headers never arrived), `total_ms` (start to terminal attempt record),
+and optional `first_token_ms` (start to first observed assistant text delta).
+`first_token_ms` is absent for non-streaming requests and streams with no text
+delta; absent means unobserved, not zero, while `0` is a valid sub-millisecond
+observation. Remaining generation time is `total_ms - first_token_ms`.
+Transcript summaries are non-streaming; continuation follows the model's
+stream setting.
+
+`SummaryUsage.cached_tokens_reported` and `reasoning_tokens_reported` are
+optional booleans: `true` means at least one summary attempt reported the
+detail, `false` means none did and the flat counter is a placeholder zero, and
+`null`/absent means an older record or one supplied without markers (unknown).
+Optional detail counters (`cached_tokens`, `cache_write_tokens`,
+`reasoning_tokens`) on `turn_usage` and `api_attempt` are omitted when
+unreported; on newer records a present `0` is a measured zero and empty detail
+objects are omitted. Records written before that distinction may carry numeric
+zero placeholders for omitted details, so a zero in an older aggregate is
+unknown unless the original provider shape is known. Missing detail or markers
+means unknown, never zero or a proven cache miss.
 
 ## Current defaults vs planned behavior
 
@@ -345,11 +461,28 @@ while it is available, it is the rollback path.
 
 - Adaptive `[compaction]` scheduling (`strategy`, `soft_*`, `mid_task_*`,
   `hard_*` aliases, and `effective` lines) and `cake debug compaction` are
-  absent from `cake 0.2.0` and older builds. A build whose
+  absent from the `cake 0.2.0` release and older builds. A local build may
+  report an older version string while containing newer commands or fields, so
+  gate on command/field presence rather than version text alone. A build whose
   `data.settings.compaction` has no `strategy`/`effective` predates adaptive
   scheduling; inspect settings with `cake debug config --json` where present,
   `cake doctor`, or manual settings reads, and upgrade Cake for the behavior in
   this reference.
+- Probe the command list (`cake debug --help`) for `compaction` instead of
+  relying on the version number. Builds with `cake debug compaction` can still
+  emit older records: `cause`, effective `strategy`, `strategy_fallback`,
+  `summary_target_tokens`, `estimated_reduction_tokens`, `elapsed_ms`, and
+  `first_token_ms` are additive metadata and are `null`/absent on records
+  written before them. Treat absence as unknown; never infer a cause, effective
+  strategy, cache miss, or zero timing from it. Raw metadata queries in
+  `analyzing-cake-sessions`'s `reference/jq-recipes.md` and `debugging-cake`
+  remain the fallback when `cake debug compaction` is unavailable or for audit
+  history.
+- Summary usage detail markers (`cached_tokens_reported`,
+  `reasoning_tokens_reported`) and optional detail counters distinguish an
+  unreported provider detail from a measured zero on newer records. On older
+  records without those markers or fields, a stored zero may be a placeholder;
+  do not compute a cache-hit rate as zero from it.
 - Older builds accept the legacy keys `enabled`, `threshold_percent`,
   `trigger_tokens`, `keep_recent_tokens`, `summary_tokens`,
   `summary_timeout_secs`, `model`, `profile`, and `reasoning_effort`, and

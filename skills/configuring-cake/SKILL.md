@@ -56,9 +56,13 @@ These reports are newer than older cake builds: `doctor`, `debug config`,
 `debug grants`, and `debug tools` are new in 077, and `debug skills` changed its
 report shape in 077i. `debug compaction` and the adaptive compaction fields
 (`strategy`, `effective`) are newer still: a build without them predates
-adaptive scheduling and has only the legacy `[compaction]` keys. Probe the
-command lists (`cake --help`, `cake debug --help`) or fall back to `cake debug
-models`, `cake --help`, and manual settings inspection.
+adaptive scheduling and has only the legacy `[compaction]` keys. Compaction
+lifecycle metadata (`cause`, effective `strategy`, `strategy_fallback`,
+estimates, `elapsed_ms`) and `api_attempt.first_token_ms` are newer again;
+older builds omit the diagnostic or those fields, and older records omit the
+metadata. Absent fields mean unrecorded or unknown, not zero or a guessed
+value. Probe the command lists (`cake --help`, `cake debug --help`) or fall back
+to `cake debug models`, `cake --help`, and manual settings inspection.
 
 | Question | Command |
 | --- | --- |
@@ -67,7 +71,7 @@ models`, `cake --help`, and manual settings inspection.
 | What filesystem grants are effective, and which source produced each path? | `cake debug grants` |
 | Why is a built-in, toolbox, or MCP tool missing or filtered? | `cake debug tools` |
 | Which skills loaded, and is the catalog over budget? | `cake debug skills` |
-| What compaction thresholds, targets, strategy, and scheduling points are effective? | `cake debug compaction` |
+| What compaction thresholds, targets, strategy, scheduling points, and stored session operations are effective? | `cake debug compaction [--session <UUID>]` |
 
 `cake doctor` reports settings health and the merged configured grant settings
 (`directories`, `[sandbox].writable`, `[sandbox].read_only`). It is not the
@@ -77,8 +81,13 @@ a grant summary and the broader effective configuration; use it for model,
 credential presence, trust, prompt source, limits, tools, skills, hooks,
 toolbox discovery, and the resolved compaction lines and budgets.
 `cake debug compaction` explains compaction defaults, limits, legacy aliases,
-strategy compatibility, and every scheduling point; add `--session <UUID>` to
-inspect one stored session's compaction state without locking or writing it.
+strategy compatibility, and every scheduling point. Add `--session <UUID>` to
+inspect one stored session without locking or writing it: the report returns
+recorded operations (status, `cause`, effective `strategy` and
+`strategy_fallback`, estimates, counts, timing, failure class), observed
+summary attempts, persisted `retry_state`, and simulated projection
+`decisions` with `unavailable_live_state`. The projection uses content-class
+estimates and never includes prompt, summary, payload, or credential text.
 `cake debug models` remains the configured model list.
 
 Where the command accepts them, pass the same `--sandbox`, `--add-dir`, and
@@ -95,6 +104,8 @@ cake debug grants --sandbox read-only --add-dir ../shared
 cake debug tools --tools Read
 cake debug skills --skills review
 cake debug compaction --json | jq '.data.configuration.effective'
+cake debug compaction --session 550e8400-e29b-41d4-a716-446655440000 --json |
+  jq '.data.session.operations'
 ```
 
 For a permission denial, start with `cake debug grants` and follow
@@ -460,6 +471,20 @@ mid-task thresholds on resume does not trip the session context-identity check;
 budgets, timeout, and summarizer selection are request-shaping and keep their
 drift rules.
 
+**Inspecting stored sessions.** On a build with `cake debug compaction`, use
+`cake debug compaction --session <UUID> --json` to read recorded operations,
+observed summary attempts, persisted `retry_state`, and simulated projection
+`decisions` without locking or writing the session. Operations expose `cause`
+(`task_end`, `pre_request_retry`, `mid_task`, `safety`, `overflow`), effective
+`strategy` (`continuation` or `transcript`), `strategy_fallback`,
+`estimated_before_tokens`/`estimated_after_tokens`/`estimated_reduction_tokens`,
+`elapsed_ms` (recorded)/`wall_elapsed_ms` (derived from timestamps)/
+`summary_time_ms`, and `failure_class` where recorded. Older records show `null`
+for fields added later; treat that as unknown rather than guessing or zero. The
+projection is a planning estimate
+from stored content only and lists `unavailable_live_state`; it is not an
+observed measurement.
+
 **Migrating from `cake-compact`.** Use one compactor per session, never both.
 To switch, set `enabled = true` with the desired thresholds, stop running
 `cake-compact run` for that workflow, and resume the session; existing wrapper
@@ -467,7 +492,8 @@ checkpoints remain active checkpoints. To roll back while the wrapper is still
 available, set `enabled = false` and return to the wrapper; disabling does not
 remove or bypass existing checkpoints. `cake debug compaction --session <UUID>
 --json` inspects stored compaction operations without calling a model or
-writing.
+writing; its operation fields are covered in
+[reference/compaction.md](reference/compaction.md#diagnostics-and-field-names).
 
 **80k/160k example for a 1M window.** For a conversation model whose global
 `[[models]]` entry declares `context_window = 1000000`, put this in
@@ -514,9 +540,14 @@ preferred/recovery targets. In `data.settings.compaction`, `trigger_tokens` and
 `threshold_percent` are legacy compatibility views, not current configuration:
 `trigger_tokens` mirrors configured `soft_tokens`, and `threshold_percent` is
 configured `soft_percent` or `80`. Read `soft_tokens`/`soft_percent` and
-`effective` instead. `cake debug compaction --json` adds configured keys,
-defaults, limits, alias precedence, strategy compatibility, and scheduling
-points; full details are in [reference/compaction.md](reference/compaction.md).
+`effective` instead. `cake debug compaction --json` reports the same resolution
+under `.data.configuration.effective` with `context_window`,
+`preferred_target_tokens` (for `target_tokens`), and
+`best_effort_timeout_secs`, plus configured keys, defaults, limits, alias
+precedence, strategy compatibility, and scheduling points. With `--session`
+it adds recorded operation metadata, observed attempts, retry state, and
+simulated decisions. Full details are in
+[reference/compaction.md](reference/compaction.md).
 
 ## Sandbox, limits, output
 
