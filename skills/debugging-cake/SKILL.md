@@ -43,7 +43,12 @@ configuration. The full command-to-question map is in `configuring-cake`.
 The `doctor`, `debug config`, `debug grants`, and `debug tools` reports are new
 in 077. `debug skills` predates 077 but its report shape changed in 077i, so its
 presence proves only that the command exists; older builds may print less than
-the catalog inventory described in `configuring-cake`.
+the catalog inventory described in `configuring-cake`. `debug compaction` and
+adaptive compaction fields (`strategy`, `effective`) are newer still, and
+lifecycle metadata (`cause`, effective `strategy`, `strategy_fallback`,
+estimates, `elapsed_ms`, `api_attempt.first_token_ms`) is newer again. Older
+records omit those metadata fields; treat absent fields as unknown, not zero or
+a guessed value.
 
 Probe the command list, not `--help` on the command itself: an unknown top-level
 token is parsed as a prompt, so `cake doctor --help` can print top-level help and
@@ -58,6 +63,7 @@ has_debug config && cake debug config
 has_debug grants && cake debug grants
 has_debug tools && cake debug tools
 has_debug skills && cake debug skills
+has_debug compaction && cake debug compaction
 ```
 
 If a probe fails, fall back to `cake debug models` where available (settings
@@ -379,6 +385,46 @@ the optional task-end attempt runs after the answer and before `task_complete`.
 A safety-limit or overflow failure can instead stop the task before its next
 provider request. Do not infer either result from the other.
 
+When the build supports it, `cake debug compaction --session <UUID> --json`
+reads the stored session without locking or mutating it and returns recorded
+operations, observed summary attempts, persisted retry state, and simulated
+projection decisions (metadata only; never prompts, summaries, payloads, or
+credentials):
+
+```bash
+if cake debug --help 2>/dev/null | grep -Eq '^[[:space:]]+compaction([[:space:]]|$)'; then
+  cake debug compaction --session "$SESSION_ID" --json |
+    jq '{summary,
+         checks:[.checks[] | select(.status != "ok") | {id, status, message}],
+         operations:[.data.session.operations[] |
+           {checkpoint_id, task_id, trigger, cause, strategy, strategy_fallback,
+            status, incomplete, estimated_before_tokens, estimated_after_tokens,
+            estimated_reduction_tokens, basis, retired_count, retained_count,
+            elapsed_ms, wall_elapsed_ms, summary_time_ms, failure_class, reason}],
+         observed_compaction_attempts:.data.session.observed.compaction_usage_attempt_count,
+         retry_state:.data.session.retry_state,
+         projection:{status:.data.session.projection.status,
+           estimate_basis:.data.session.projection.estimate_basis,
+           decisions:[.data.session.projection.decisions[] |
+             {cause, status, trigger_reached, applicable, reason}],
+           unavailable_live_state:.data.session.projection.unavailable_live_state}}'
+else
+  echo "cake debug compaction unavailable in this build; use raw records below" >&2
+fi
+```
+
+`projection` decisions are simulated preparation results from stored content
+(`content_class` estimate) with `status` `prepared`, `no_op`, `no_fit`, or
+`error`; live prompt prefix, tool-schema tokens, cached tool-output projections,
+pins, and image state are listed in `unavailable_live_state`. `retry_state` uses
+persisted evidence (legacy records without `cause` fall back to a task-end
+position heuristic). Operation `cause` is `task_end`, `pre_request_retry`,
+`mid_task`, `safety`, or `overflow`; effective `strategy` is `continuation` or
+`transcript`, with `strategy_fallback: true` when `auto` fell back. Older
+records show `null` for fields added later; do not guess them. Raw records
+omit `strategy_fallback` when false, so absent/false means no fallback only
+when `strategy` is recorded; with no recorded strategy it is unknown.
+
 Read only compaction metadata from the session JSONL and telemetry sidecar.
 Never select `compaction.summary`, `compaction.retained`, raw provider error
 text, or other record bodies:
@@ -388,18 +434,24 @@ SESSION="$LATEST"
 jq -c 'select(.type == "compaction_start" or .type == "compaction"
               or .type == "compaction_end")
   | if .type == "compaction" then
-      {type, checkpoint_id, task_id, trigger, timestamp,
+      {type, checkpoint_id, task_id, trigger, cause, strategy,
+       strategy_fallback, timestamp,
        before_tokens: .estimated_input.before_tokens,
        after_tokens: .estimated_input.after_tokens,
        basis: .estimated_input.basis,
+       summary_target_tokens, estimated_summary_tokens,
        summary_usage, summary_time_ms, retained_count: (.retained | length)}
     elif .type == "compaction_end" then
-      {type, checkpoint_id, task_id, trigger, timestamp, status, failure_class,
-       estimated_before_tokens, estimated_after_tokens, basis,
-       retired_count, retained_count, reason}
+      {type, checkpoint_id, task_id, trigger, cause, strategy,
+       strategy_fallback, timestamp, status, failure_class,
+       estimated_before_tokens, estimated_after_tokens,
+       estimated_reduction_tokens, basis, retired_count, retained_count,
+       summary_target_tokens, estimated_summary_tokens, elapsed_ms, reason}
     else
-      {type, checkpoint_id, task_id, trigger, timestamp,
-       estimated_before_tokens, context_window, summary_instruction_version}
+      {type, checkpoint_id, task_id, trigger, cause, strategy,
+       strategy_fallback, timestamp, estimated_before_tokens,
+       estimated_after_tokens, estimated_reduction_tokens, context_window,
+       summary_target_tokens, summary_instruction_version}
     end' "$SESSION"
 
 jq -c 'select(.type == "turn_usage" and .purpose == "compaction")
@@ -409,8 +461,8 @@ jq -c 'select(.type == "turn_usage" and .purpose == "compaction")
 if [ -f "$TELEMETRY" ]; then
   jq -c 'select(.type == "api_attempt" and .purpose == "compaction")
     | {timestamp, turn_index, attempt, compaction_id, summary_step,
-       request_ms, parse_ms, total_ms, status_code, terminal_class,
-       usage_presence, model, error_present: (.error != null)}' "$TELEMETRY"
+       request_ms, parse_ms, total_ms, first_token_ms, status_code,
+       terminal_class, usage_presence, model, error_present: (.error != null)}' "$TELEMETRY"
 else
   echo "Telemetry sidecar not found: $TELEMETRY" >&2
 fi
@@ -419,12 +471,26 @@ fi
 Join records by `checkpoint_id`; summary-purpose `turn_usage` and telemetry
 `api_attempt` records join it through `compaction_id`. Multiple summary attempts
 can belong to one checkpoint, and one task can contain multiple attempts.
+`elapsed_ms` on `compaction_end` is recorded operation time; `summary_time_ms`
+on the checkpoint is summary-stage wall time; `wall_elapsed_ms` in the
+diagnostic is derived from start/end timestamps. Telemetry timing is
+`request_ms` (attempt start to response headers), `parse_ms` (headers to parsed
+body; 0 when headers never arrived), `total_ms` (start to terminal attempt
+record), and optional `first_token_ms` (start to first observed assistant text
+delta; remaining generation is `total_ms - first_token_ms`). `first_token_ms` is
+absent for non-streaming requests (including transcript summaries) and streams
+with no text delta; absence means unobserved, not zero, while `0` is valid.
 `task_complete.usage` already includes compaction attempts, so never add
 `summary_usage` or summary-purpose `turn_usage` on top. Missing `summary_usage`,
-`summary_time_ms`, or cache fields mean not recorded, never zero or a proven
-cache miss.
+timing fields, cache/reasoning details, or `cached_tokens_reported`/
+`reasoning_tokens_reported` markers mean not recorded or unreported, never zero
+or a proven cache miss. Older records may store numeric zero placeholders for
+omitted usage details, so a zero in an older aggregate is unknown unless the
+original provider shape is known.
 
-Read `compaction_end` by `status`, then `failure_class`:
+Read `compaction_end` by recorded `cause` and effective `strategy`/
+`strategy_fallback` first (unknown on older records), then `status`, then
+`failure_class`:
 
 | Evidence | Meaning |
 | --- | --- |
@@ -455,11 +521,17 @@ retries before the next task's first request, including after resume.
 Older hard-stop builds treated legacy `hard_tokens`, `hard_percent`, and
 `hard_limit_*` settings as a pre-request hard stop; current builds map them to
 the best-effort mid-task line, and only the derived safety line is mandatory.
-Check `cake debug config --json | jq '.data.settings.compaction'` for the
-resolved `strategy`, `effective` soft/mid-task/safety lines, and
-`validation_error`. A build without `strategy`/`effective` compaction fields
-predates adaptive scheduling; a stop at its configured hard line is old
-hard-stop behavior, not an automatic-continuation failure.
+Check `cake debug compaction --session <UUID> --json` when available for
+recorded operation `cause`, effective `strategy`/`strategy_fallback`, estimates,
+`elapsed_ms`/`wall_elapsed_ms`/`summary_time_ms`, observed attempts,
+`retry_state`, and simulated `projection.decisions`. A build without
+`cake debug compaction`, or an operation whose `cause`/`strategy` is `null`,
+predates that metadata; do not guess it. Check `cake debug config --json |
+jq '.data.settings.compaction'` for the resolved `strategy`, `effective`
+soft/mid-task/safety lines, and `validation_error`. A build without
+`strategy`/`effective` compaction fields predates adaptive scheduling; a stop
+at its configured hard line is old hard-stop behavior, not an
+automatic-continuation failure.
 Route threshold, strategy, or model changes to `configuring-cake`; route full
 lifecycle, projection, usage, or cache analysis to `analyzing-cake-sessions`.
 
