@@ -412,6 +412,79 @@ them because the inner process inherits the outer profile; neither fix changes
 the outer policy. On a cake release that predates these defaults, also add
 `read_only = ["~/.config/cake"]`.
 
+### Test a fresh cake outside the outer sandbox
+
+When the current terminal is a Rex session (`REX_BIN_DIR` is set), a new Rex
+session runs outside this Cake process. A fresh Cake started there applies its
+own `--sandbox` policy, unlike the nested invocation above, and does not need
+the `CAKE_DATA_DIR` redirect or outer state grants. Use it when the current
+outer sandbox would mask the behavior under test — for example, after changing
+`[sandbox]` grants, checking `cake debug grants` for a fresh run, or verifying
+`workspace-write-interactive` application launch.
+
+Invoke Rex from the Bash tool as `"$REX_BIN_DIR/Rex"` (capital R). Plain `rex`
+may not be on Cake's `PATH`, and listing `$REX_BIN_DIR` may be denied even
+though executing the binary works. The Rex session may not have this Cake
+session's provider credentials, so write a needed credential to a mode-600
+temporary file, source it in the launcher, and delete it before the fresh Cake
+starts. Never pass a token on the command line or print it.
+
+```bash
+set -u
+umask 077
+envfile=$(mktemp /tmp/cake-verify.XXXXXX) || exit 1
+trap 'rm -f "$envfile"' EXIT
+token_var=OPENCODE_ZEN_API_TOKEN
+printf 'export %s=%q\n' "$token_var" "${!token_var}" > "$envfile"
+chmod 600 "$envfile"
+
+prompt='Use the Bash tool to run exactly one command: open https://example.com. Do not run any other command. Then reply with the exit code and any stdout/stderr.'
+cake_bin="$HOME/bin/cake"
+created=$("$REX_BIN_DIR/Rex" new CakeVerify -c "$PWD" --window Cake --keep-open --json -- /bin/bash -c 'if [ ! -r "$1" ]; then exit 10; fi; . "$1" || { rm -f "$1"; exit 11; }; rm -f "$1"; exec "$2" --sandbox workspace-write-interactive --tools Bash --output-format json "$3"' _ "$envfile" "$cake_bin" "$prompt") || exit 1
+session=$(printf '%s' "$created" | jq -er '.session_id') || exit 1
+block=$(printf '%s' "$created" | jq -er '.initial_windows[0].block_ids[0]') || exit 1
+```
+
+Replace `OPENCODE_ZEN_API_TOKEN` with the credential name the fresh run needs,
+`cake_bin` with the absolute path to the binary under test, and the policy,
+tool set, and prompt with the scenario. Omit model, profile, and
+reasoning-effort overrides unless the scenario tests them, so the fresh run
+uses the user's settings.
+
+Wait for the child to exit and read its output:
+
+```bash
+"$REX_BIN_DIR/Rex" wait -s "$session" "$block" --for 2m --json
+"$REX_BIN_DIR/Rex" capture -s "$session" -b "$block" --trim
+```
+
+`block call -s "$session" -b "$block" process` reports `last_exit` (null while
+running, `exit_code` after exit) rather than a `running` boolean; do not poll it
+for `.running`. A zero exit from an `open` command does not prove the intended
+application launched; check an observable result such as the frontmost
+application, before and after.
+
+For a grant report that reflects a fresh environment, run the inspection in the
+same Rex session rather than inside the current Cake's Bash, then capture the
+new block. `Rex run` prints the new block's JSON, not the command's output:
+
+```bash
+tab=$("$REX_BIN_DIR/Rex" run -s "$session" -c "$PWD" --label Grants --keep-open \
+  --focus=false --wait --json -- "$cake_bin" debug grants \
+  --sandbox workspace-write-interactive --json)
+"$REX_BIN_DIR/Rex" capture -s "$session" \
+  -b "$(printf '%s' "$tab" | jq -er '.block_ids[0]')" --trim
+```
+
+Kill the verification session when done and confirm it is gone:
+
+```bash
+"$REX_BIN_DIR/Rex" kill "$session"
+"$REX_BIN_DIR/Rex" ls --json
+```
+
+Remove any temporary files; never leave the verification session behind.
+
 ## 7. Common failures
 
 | Symptom | Interpretation |
@@ -438,6 +511,10 @@ After changing grants: repeat the original command from the original working
 directory with the original policy and grants, and show that an **unrelated**
 path is still blocked. Record the platform, denied operation and path, the rule
 or grant changed, and any check that could not run.
+
+To verify behavior the current outer sandbox would mask, such as an interactive
+policy launch or a fresh invocation's grants, run the Rex-launched fresh Cake in
+§6 and record its policy, command, and observable result.
 
 For a nested invocation, also record the outer policy and whether
 `CAKE_DATA_DIR` was overridden.
