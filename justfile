@@ -7,17 +7,19 @@ hooks:
     git config core.hooksPath .githooks
     @echo "Installed .githooks (commit-msg)."
 
-# Validate every skill: frontmatter, name/dir match, 400-char budget, links.
+# Validate every skill: YAML, name/dir, 400 decoded chars, links and anchors.
+# Needs Python 3 and PyYAML (Ruby YAML fallback); no Cake required.
 validate:
     ./scripts/validate-skills.sh
 
-# Report cake's rendered skill-catalog size and description warnings (needs `cake`).
+# Check this repo's catalog in an isolated workspace (needs Cake + Python 3).
 catalog:
-    @tmp="$(mktemp -d)"; \
-    mkdir -p "$tmp/.agents/skills"; \
-    for d in skills/*/; do ln -sfn "$PWD/$d" "$tmp/.agents/skills/$(basename "$d")"; done; \
-    (cd "$tmp" && cake debug skills); \
-    rm -rf "$tmp"
+    @python3 ./scripts/check-catalog.py
+
+# Optional compatibility checks for jq snippets and Cake's CLI/diagnostic surface.
+# Needs Python 3; uses jq and Cake when each is on PATH.
+compat:
+    @python3 ./scripts/check-compat.py
 
 # Copy the skills into ~/.agents/skills (a snapshot; re-run to update).
 install:
