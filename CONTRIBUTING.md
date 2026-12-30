@@ -83,7 +83,7 @@ The catalog is rendered XML in the system prompt:
 
 ## Compatibility
 
-These skills target **Cake v0.3.0**. The compatibility surfaces they read are:
+These skills target **Cake v0.4.0**. The compatibility surfaces they read are:
 
 - the `SKILL.md` frontmatter contract (`name` and `description`; other keys are
   ignored) and `[skills]` discovery/budget settings;

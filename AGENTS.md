@@ -12,7 +12,7 @@ Compatibility surface: the `SKILL.md` frontmatter contract (Cake parses `name`
 and `description` and ignores other keys), each skill's description text (which
 Cake renders into the system prompt for routing), `[skills]` discovery and
 budgets, session JSONL format 4, exit codes, `CAKE_DATA_DIR`, and diagnostic
-JSON `schema_version: 1`. The current compatibility target is Cake v0.3.0.
+JSON `schema_version: 1`. The current compatibility target is Cake v0.4.0.
 
 Cake discovers project `.agents/skills/`, configured `[skills].path` roots
 (one platform-separated string; `~` expands; a project value requires

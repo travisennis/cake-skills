@@ -113,7 +113,7 @@ diagnostics.
 
 ## Compatibility
 
-These skills target **Cake v0.3.0**. They rely on user-facing surfaces that Cake
+These skills target **Cake v0.4.0**. They rely on user-facing surfaces that Cake
 versions deliberately:
 
 - `SKILL.md` discovery, the frontmatter `name`/`description` contract, and the
