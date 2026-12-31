@@ -930,7 +930,7 @@ finishes inside it returns ordinary output and an exit footer; a command still
 running when the window ends, or started with `background: true`, returns output
 so far and a `bash_` session ID and continues in the same sandbox. Poll with
 `BashSession` rather than waiting in the foreground. `BashSession.read.wait`
-defaults to 10 seconds, is capped at 120, and accepts `0` for a nonblocking poll;
+defaults to 10 seconds, is capped at 600, and accepts `0` for a nonblocking poll;
 reads return only new output. `BashSession` can kill the process group and list
 live or recently exited sessions; completed sessions remain readable for a
 bounded time, and sessions do not survive a Cake restart. A running command or

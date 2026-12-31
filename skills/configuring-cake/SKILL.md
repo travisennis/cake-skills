@@ -694,7 +694,7 @@ Defaults and behavior:
 - Bash's `timeout` is a foreground yield window (default 60 s, clamped to
   1–60): a still-running command or `background: true` returns output plus a
   `bash_…` session ID and continues under the same sandbox. `BashSession.read`
-  defaults to a 10 s wait, capped at 120 s; `0` polls. Session IDs do not
+  defaults to a 10 s wait, capped at 600 s; `0` polls. Session IDs do not
   survive a Cake restart.
 
 ### Images
